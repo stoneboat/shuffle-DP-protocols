@@ -1,5 +1,6 @@
 #include "net_serialize.h"
 #include "gc_protocol.h"
+#include "circuit_stats.h"
 #include <iostream>
 #include <fstream>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <random>
 #include <cmath>
 #include <algorithm>
+#include <memory>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <libgen.h>
@@ -17,7 +19,10 @@ struct Args {
     std::string circuit = "treemech";
     int T = -1, D = 2, K = 8;  // T=-1 means auto (T=N for treemech)
     int N_sort = -1; // -1 means auto (N_sort=N)
-    int NB = 8;      // noise bits for selection
+    int NB = 8;      // noise bits
+    int shares = 2;
+    bool circuit_stats = false;
+    std::string dump_gates;
     bool balanced = true;        // legacy flag; mirrors partition_mode for back-compat
     PartitionMode partition_mode = PART_TOPOLOGICAL_BALANCED;
     bool partition_explicit = false; // true if --partition was passed
@@ -44,6 +49,9 @@ static Args parseArgs(int argc, char** argv) {
         else if (arg == "--D" && i+1 < argc) a.D = atoi(argv[++i]);
         else if (arg == "--K" && i+1 < argc) a.K = atoi(argv[++i]);
         else if (arg == "--NB" && i+1 < argc) a.NB = atoi(argv[++i]);
+        else if (arg == "--shares" && i+1 < argc) a.shares = atoi(argv[++i]);
+        else if (arg == "--circuit-stats") a.circuit_stats = true;
+        else if (arg == "--dump-gates" && i+1 < argc) { a.dump_gates = argv[++i]; a.circuit_stats = true; }
         else if (arg == "--unbalanced") {
             a.balanced = false;
             a.partition_mode = PART_UNBALANCED;
@@ -63,6 +71,7 @@ static Args parseArgs(int argc, char** argv) {
         else if (arg == "--n-min" && i+1 < argc) a.n_min = atoi(argv[++i]);
         else if (arg == "--n-max" && i+1 < argc) a.n_max = atoi(argv[++i]);
     }
+    if (a.shares < 1) throw std::invalid_argument("--shares must be positive");
     return a;
 }
 
@@ -74,8 +83,13 @@ static emp::BristolFormat* buildCircuit(const Args& a) {
         return buildTreeMechanismCircuit(T, a.D, a.K);
     if (a.circuit == "seqsum")
         return buildSequentialSumCircuit(n_sort, a.K);
-    if (a.circuit == "gausssum")
-        return buildTreeSumCircuit(n_sort, a.K);
+    if (a.circuit == "gausssum") {
+        assert(n_sort >= 2 && a.K >= 1 && a.K <= 30 && a.NB >= 1 && a.NB <= 62);
+        uint64_t max_sum = (uint64_t)n_sort * ((1ULL << a.K) - 1);
+        int noise_bits = 1;
+        for (auto v = max_sum; v; v >>= 1) noise_bits++;
+        return buildTreeSumCircuit(n_sort, a.K, std::max(a.NB, noise_bits));
+    }
     if (a.circuit == "treesum")
         return buildTreeSumCircuit(n_sort, a.K);
     if (a.circuit == "bitonic")
@@ -110,20 +124,23 @@ static std::vector<int> sampleInputBits(const Args& a, emp::BristolFormat* circ,
     int K = a.K, NB = a.NB;
 
     if (a.circuit == "gausssum") {
+        NB = total_inputs - N * K - 1;
         const double epsilon = 1.0;
         const int max_val = (1 << K) - 1;
         const double delta_dp = 1.0 / ((double)N * N);
         const double sigma_central = max_val * std::sqrt(2.0 * std::log(1.25 / delta_dp)) / epsilon;
-        const double sigma_local   = sigma_central / std::sqrt((double)N);
         std::uniform_int_distribution<int> val_dist(0, max_val);
-        std::normal_distribution<double> noise_dist(0.0, sigma_local);
+        std::normal_distribution<double> noise_dist(0.0, sigma_central);
         for (int c = 0; c < N; c++) {
             int x_i = val_dist(rng);
-            double z_i = noise_dist(rng);
-            int noisy = std::clamp((int)std::round(x_i + z_i), 0, max_val);
             for (int b = 0; b < K; b++)
-                bits[c * K + b] = (noisy >> b) & 1;
+                bits[c * K + b] = (x_i >> b) & 1;
         }
+        int64_t max_sum = (int64_t)N * max_val;
+        int64_t z = (int64_t)std::clamp(std::floor(noise_dist(rng) + 0.5), -(double)max_sum, (double)max_sum);
+        uint64_t z_u = (uint64_t)z;
+        for (int b = 0; b < NB; b++) bits[N * K + b] = (z_u >> b) & 1;
+        bits.back() = 1;
         return bits;
     }
 
@@ -151,7 +168,7 @@ static std::vector<int> sampleInputBits(const Args& a, emp::BristolFormat* circ,
     }
 
     if (a.circuit == "select") {
-        // One-hot votes + Gumbel-per-choice sampled in plaintext, biased into
+        // One-hot votes + Gumbel(0, 2/epsilon), biased into unsigned NB bits.
         const double epsilon = 1.0;
         const int D = a.D;
         const int noise_mid = 1 << (NB - 1);
@@ -163,12 +180,11 @@ static std::vector<int> sampleInputBits(const Args& a, emp::BristolFormat* circ,
             bits[i * D + pick] = 1;
         }
         for (int j = 0; j < D; j++) {
-            double g = -std::log(-std::log(u01(rng))) / epsilon;
+            double g = -2.0 * std::log(-std::log(u01(rng))) / epsilon;
             int g_u = std::clamp((int)std::round(g + noise_mid), 0, noise_max);
             for (int b = 0; b < NB; b++)
                 bits[N * D + j * NB + b] = (g_u >> b) & 1;
         }
-        bits[N * D + D * NB] = 1;  // constant-1
         return bits;
     }
 
@@ -280,6 +296,7 @@ static RunResult runProtocol(const Args& args) {
     // ── Phase 0: Send partition info to each client ─────────────────────────
     for (int c = 0; c < N; c++) {
         PartitionInfo pi = makePartitionInfo(gp, circ, c);
+        pi.shares = args.shares;
         sendPartitionInfo(ios[c], pi);
         ios[c]->flush();
     }
@@ -291,7 +308,6 @@ static RunResult runProtocol(const Args& args) {
     if (args.verbose) std::cout << "[Evaluator] Delta+seed derived locally." << std::endl;
 
     // ── Phase 1: Sequential garbling with boundary coordination ─────────────
-    std::map<int, BoundaryHashInfo> boundary_hash_store;
     std::map<std::pair<int,int>, BoundaryTransferResult> boundary_transfers;
     std::vector<emp::block> all_garbled_tables;
     std::map<int, emp::block> output_W0;
@@ -312,40 +328,53 @@ static RunResult runProtocol(const Args& args) {
         }
     }
 
+    PermXOTARE pxt_decode(8, 4);
+    pxt_decode.Setup(/*build_table=*/false);
+    if (totalBoundaryPins(gp)) pxt_decode.LoadOrBuild("bin/lookup_20.mmap.bin", "bin/lookup_20.bin");
+    struct BoundaryWireEncoding { BoundaryEncodingSum bytes[16]; int contributors = 0; };
+    std::map<std::pair<int,int>, BoundaryWireEncoding> boundary_encs;
+    double boundary_decode_us = 0;
+    auto receive_boundary = [&](emp::NetIO* io, int consumer, int wire) {
+        auto key = std::make_pair(consumer, wire);
+        auto& sums = boundary_encs[key];
+        for (int j = 0; j < 16; j++) recvBoundaryEncodingShares(io, sums.bytes[j], boundaryShareTag(consumer, wire, j, circ->num_wire), args.shares);
+        if (++sums.contributors != 2) return;
+        ScopedTimer timer(boundary_decode_us);
+        uint8_t diff0[16], diff1[16];
+        for (int j = 0; j < 16; j++) {
+            auto& sum = sums.bytes[j];
+            std::vector<int> mask(16);
+            for (int bit = 0; bit < 16; bit++) mask[bit] = (sum.mask >> bit) & 1;
+            auto [first, second] = pxt_decode.DecodeAggregated(sum.enc[0], sum.enc[1], mask);
+            if (first.empty() || second.empty()) throw std::runtime_error("Boundary ARE decode failed");
+            diff0[j] = bitsToUint8(first);
+            diff1[j] = bitsToUint8(second);
+        }
+        BoundaryTransferResult transfer{};
+        memcpy(&transfer.xor_diff_0, diff0, 16);
+        memcpy(&transfer.xor_diff_1, diff1, 16);
+        boundary_transfers[key] = transfer;
+        boundary_encs.erase(key);
+    };
+
     for (int c = 0; c < N; c++) {
         if (args.verbose)
             std::cout << "[Evaluator] Processing client " << c << "..." << std::endl;
 
-        // ── Boundary: relay hash info to consumer, receive results ───────
-        if (c > 0 && !gp.boundary_in[c].empty()) {
-            sendInt(ios[c], (int)gp.boundary_in[c].size());
-            for (auto& [wire_id, producer] : gp.boundary_in[c]) {
-                auto it = boundary_hash_store.find(wire_id);
-                assert(it != boundary_hash_store.end());
-                sendBoundaryHashInfo(ios[c], it->second);
-            }
-            ios[c]->flush();
-
+        // ── Receive boundary consumer shares ────────────────────────────
+        sendInt(ios[c], (int)gp.boundary_in[c].size());
+        ios[c]->flush();
+        if (!gp.boundary_in[c].empty()) {
             int n_results = recvInt(ios[c]);
-            for (int i = 0; i < n_results; i++) {
-                BoundaryResultMsg br = recvBoundaryResult(ios[c]);
-                BoundaryTransferResult bt;
-                bt.xor_diff_0 = br.xor_diff_0;
-                bt.xor_diff_1 = br.xor_diff_1;
-                bt.perm_bit = br.perm_bit;
-                bt.W0_dst = emp::zero_block;
-                bt.W1_dst = emp::zero_block;
-                boundary_transfers[{c, br.wire_id}] = bt;
+            if (n_results != (int)gp.boundary_in[c].size()) throw std::runtime_error("Boundary count mismatch");
+            for (const auto& [expected_wire, producer] : gp.boundary_in[c]) {
+                int wire = recvInt(ios[c]);
+                if (wire != expected_wire) throw std::runtime_error("Unexpected boundary wire");
+                receive_boundary(ios[c], c, wire);
             }
-
-            sendInt(ios[c], 1);
-            ios[c]->flush();
-        } else if (c > 0) {
-            sendInt(ios[c], 0);
-            ios[c]->flush();
-            sendInt(ios[c], 1);
-            ios[c]->flush();
         }
+        sendInt(ios[c], 1);
+        ios[c]->flush();
 
         // ── Receive garbled tables ───────────────────────────────────────
         int n_tables = recvInt(ios[c]);
@@ -357,9 +386,12 @@ static RunResult runProtocol(const Args& args) {
 
         // ── Receive boundary producer data ───────────────────────────────
         int n_prod = recvInt(ios[c]);
-        for (int i = 0; i < n_prod; i++) {
-            BoundaryHashInfo bh = recvBoundaryHashInfo(ios[c]);
-            boundary_hash_store[bh.wire_id] = bh;
+        if (n_prod != (int)gp.boundary_out[c].size()) throw std::runtime_error("Boundary producer count mismatch");
+        for (const auto& [expected_wire, expected_consumer] : gp.boundary_out[c]) {
+            int wire = recvInt(ios[c]);
+            int consumer = recvInt(ios[c]);
+            if (wire != expected_wire || consumer != expected_consumer) throw std::runtime_error("Unexpected boundary destination");
+            receive_boundary(ios[c], consumer, wire);
         }
 
         // ── Receive output W0 labels ─────────────────────────────────────
@@ -376,8 +408,11 @@ static RunResult runProtocol(const Args& args) {
             int wire_id = recvInt(ios[c]);
             OTWireEncs owe;
             for (int b = 0; b < 16; b++) {
-                owe.se[b] = recvSenderEncoding(ios[c]);
-                owe.re[b] = recvReceiverEncoding(ios[c]);
+                if (args.shares > 1) recvInputEncodingShares(ios[c], owe.se[b], owe.re[b], (uint64_t)wire_id * 16 + b, args.shares);
+                else {
+                    owe.se[b] = recvSenderEncoding(ios[c]);
+                    owe.re[b] = recvReceiverEncoding(ios[c]);
+                }
             }
             ot_encs[wire_id] = owe;
         }
@@ -385,6 +420,8 @@ static RunResult runProtocol(const Args& args) {
         // ── Receive client metrics ───────────────────────────────────────
         all_metrics[c] = recvClientMetrics(ios[c]);
     }
+
+    if (!boundary_encs.empty() || boundary_transfers.size() != (size_t)totalBoundaryPins(gp)) throw std::runtime_error("Incomplete boundary encodings");
 
     if (args.verbose)
         std::cout << "[Evaluator] All client data received. Decoding + evaluating..." << std::endl;
@@ -418,8 +455,9 @@ static RunResult runProtocol(const Args& args) {
     }
 
     // ── Phase 3: Evaluate ───────────────────────────────────────────────────
-    double eval_us = 0;
+    double eval_us = boundary_decode_us;
     std::vector<emp::block> eva_wires(circ->num_wire);
+    std::vector<emp::block> source_wires(circ->num_wire);
     {
         ScopedTimer et(eval_us);
         emp::MemIO mem_io;
@@ -437,15 +475,13 @@ static RunResult runProtocol(const Args& args) {
         emp::CircuitExecution::circ_exec = eva;
 
         for (int w = 0; w < total_inputs; w++)
-            eva_wires[w] = eva_inputs[w];
+            source_wires[w] = eva_wires[w] = eva_inputs[w];
 
         for (int c = 0; c < N; c++) {
-            if (c > 0) {
-                for (auto& [wire_id, producer] : gp.boundary_in[c]) {
-                    auto it = boundary_transfers.find({c, wire_id});
-                    if (it != boundary_transfers.end())
-                        eva_wires[wire_id] = applyBoundaryARE(eva_wires[wire_id], it->second);
-                }
+            eva->mitccrh.renew_ks(0);
+            for (int w = gp.inp_start[c]; w < gp.inp_end[c]; w++) eva_wires[w] = source_wires[w];
+            for (auto& [wire_id, producer] : gp.boundary_in[c]) {
+                eva_wires[wire_id] = applyBoundaryARE(source_wires[wire_id], boundary_transfers.at({c, wire_id}));
             }
             for (int g = gp.gate_start[c]; g < gp.gate_end[c]; g++) {
                 int in0 = circ->gates[4*g+0];
@@ -458,6 +494,7 @@ static RunResult runProtocol(const Args& args) {
                     eva_wires[out_w] = emp::CircuitExecution::circ_exec->and_gate(eva_wires[in0], eva_wires[in1]);
                 else if (type == NOT_GATE)
                     eva_wires[out_w] = emp::CircuitExecution::circ_exec->not_gate(eva_wires[in0]);
+                source_wires[out_w] = eva_wires[out_w];
             }
         }
         delete eva;
@@ -469,7 +506,7 @@ static RunResult runProtocol(const Args& args) {
         int w = gp.out_base + i;
         auto it = output_W0.find(w);
         assert(it != output_W0.end() && "Missing output W0 label");
-        output_bits[i] = (int)emp::getLSB(eva_wires[w]) ^ (int)emp::getLSB(it->second);
+        output_bits[i] = (int)emp::getLSB(source_wires[w]) ^ (int)emp::getLSB(it->second);
     }
 
     if (args.verbose) {
@@ -509,6 +546,28 @@ int main(int argc, char** argv) {
     Args args = parseArgs(argc, argv);
     args.self_path = argv[0];
     std::string client_bin = getClientPath(args.self_path);
+
+    if (args.circuit_stats) {
+        std::unique_ptr<emp::BristolFormat> circuit(buildCircuit(args));
+        auto stats = circuitFanoutStats(*circuit);
+        auto write = [&](std::ostream& out) {
+            out << "circuit,N,K,D,T,NB_requested," << CIRCUIT_STATS_HEADER << '\n';
+            out << args.circuit << ',' << args.num_clients << ',' << args.K << ',' << args.D << ',' << (args.T > 0 ? args.T : args.num_clients) << ',' << args.NB << ',';
+            writeCircuitStatsRow(out, *circuit, stats);
+        };
+        write(std::cout);
+        if (!args.csv_file.empty()) {
+            std::ofstream out(args.csv_file);
+            if (!out) throw std::runtime_error("Cannot open circuit stats CSV");
+            write(out);
+        }
+        if (!args.dump_gates.empty()) {
+            std::ofstream out(args.dump_gates);
+            if (!out) throw std::runtime_error("Cannot open gate dump CSV");
+            writeCircuitGates(out, *circuit, stats);
+        }
+        return 0;
+    }
 
     if (args.benchmark) {
         args.spawn_clients = true;
@@ -565,7 +624,6 @@ int main(int argc, char** argv) {
                     printSummary(r);
                     all_results.push_back(std::move(r));
 
-                    port += n + 10;
                 }
             }
         }
@@ -580,7 +638,15 @@ int main(int argc, char** argv) {
 
     // Single experiment mode
     if (args.spawn_clients) {
-        auto pids = spawnClients(args.num_clients, args.base_port, client_bin);
+        std::vector<std::string> per_client_inputs;
+        if (args.circuit == "gausssum") {
+            auto* circ = buildCircuit(args);
+            auto gp = computePartitionByMode(circ, args.num_clients, args.partition_mode, args.gamma);
+            std::mt19937 rng(2026);
+            per_client_inputs = sliceInputsPerClient(sampleInputBits(args, circ, rng), gp);
+            delete circ;
+        }
+        auto pids = spawnClients(args.num_clients, args.base_port, client_bin, per_client_inputs);
         RunResult r = runProtocol(args);
         waitForAll(pids);
 
