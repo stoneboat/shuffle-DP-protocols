@@ -1,10 +1,4 @@
-flask
-requests
-PySocks
-eth-brownie
-numpy
-aioipfs
 ipykernel
-kahip
 matplotlib
+numpy
 pandas

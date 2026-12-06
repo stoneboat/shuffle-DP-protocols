@@ -1,23 +1,19 @@
-.ipynb_checkpoints/
-hidden_relay_service/
-hidden_client
-logs/
-
-build/
-dist/
-*.egg-info/
-*.pyc
-*.pyo
-*.pyd
-*.pyw
-*.pyz
-*.pywz
-*.pyzw
-*.pyzwz
+# Local notes, tools, and logs
+/docs/
 .claude
 .idea
-src/utils/mcl
-src/utils/emp-tool
-src/are-protocol/bin/
-src/are-protocol-network/bin/
+logs/
+
+# Notebook and Python environments
+.ipynb_checkpoints/
+__pycache__/
+*.py[co]
+.venv/
+
+# Local cryptographic dependencies and build products
+/src/utils/mcl/
+/src/utils/emp-tool/
+/src/are-protocol/bin/
+/src/are-protocol-network/bin/
+build/
 *.bin
