@@ -1,0 +1,13 @@
+workload,clients,candidates,are_raw,are_interpreted,expected,passed
+selection,4,4,2,2,2,1
+selection,4,8,2,2,2,1
+distinct,4,,256,1,1,1
+selection,8,4,2,2,2,1
+selection,8,8,2,2,2,1
+distinct,8,,258,3,3,1
+selection,16,4,2,2,2,1
+selection,16,8,2,2,2,1
+distinct,16,,258,3,3,1
+selection,32,4,2,2,2,1
+selection,32,8,2,2,2,1
+distinct,32,,258,3,3,1

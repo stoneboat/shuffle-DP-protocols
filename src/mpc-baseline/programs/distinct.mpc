@@ -1,0 +1,29 @@
+# Compile with ./compile.py -R 64 /path/to/distinct.mpc N
+from Compiler.library import print_ln, start_timer, stop_timer
+from Compiler.types import regint, sint
+
+clients = int(program.args[1])
+if clients < 1:
+    raise ValueError("distinct requires N >= 1")
+
+start_timer(2)
+values = [sint.get_input_from(0) + sint.get_input_from(1) for i in range(clients)]
+# An element contributes one exactly when it differs from every earlier
+# element. Eight low difference bits suffice for equality of honest uint8
+# inputs. A balanced product reduces the number of dependent multiplications.
+count = sint(1)
+for i in range(1, clients):
+    different = [values[i].not_equal(values[j], bit_length=8) for j in range(i)]
+    while len(different) > 1:
+        pairs = [different[j] * different[j + 1] for j in range(0, len(different) - 1, 2)]
+        if len(different) % 2:
+            pairs.append(different[-1])
+        different = pairs
+    count += different[0]
+noisy_count = count - 2  # Fixed signed test offset in place of a Laplace sample.
+stop_timer(2)
+
+start_timer(1)
+output = noisy_count.reveal()
+stop_timer(1)
+print_ln('RESULT %s', regint(output))

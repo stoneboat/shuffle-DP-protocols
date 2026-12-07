@@ -1,0 +1,39 @@
+# Compile with ./compile.py -R 64 /path/to/selection.mpc N D
+from Compiler.library import print_ln, start_timer, stop_timer
+from Compiler.types import sint
+
+clients, candidates = map(int, program.args[1:])
+if clients < 1 or candidates < 2:
+    raise ValueError("selection requires N >= 1 and D >= 2")
+
+# Fixed, shifted 8-bit test offsets in place of quantized Gumbel samples.
+offsets = (128, 130, 130, 127)
+score_bits = (clients + max(offsets)).bit_length()
+
+start_timer(2)
+# Each server privately inputs its own row-major file of additive shares.
+scores = [sint(offsets[j % len(offsets)]) for j in range(candidates)]
+for i in range(clients):
+    for j in range(candidates):
+        scores[j] += sint.get_input_from(0) + sint.get_input_from(1)
+
+# A tournament preserves the first index on a tie. Independent comparisons
+# at each level can be batched by the MP-SPDZ compiler.
+pool = [(score, index) for index, score in enumerate(scores)]
+while len(pool) > 1:
+    winners = []
+    for j in range(0, len(pool) - 1, 2):
+        left_score, left_index = pool[j]
+        right_score, right_index = pool[j + 1]
+        take_right = right_score.greater_than(left_score, bit_length=score_bits)
+        winners.append((take_right.if_else(right_score, left_score),
+                        take_right.if_else(right_index, left_index)))
+    if len(pool) % 2:
+        winners.append(pool[-1])
+    pool = winners
+stop_timer(2)
+
+start_timer(1)
+output = pool[0][1].reveal()
+stop_timer(1)
+print_ln('RESULT %s', output)

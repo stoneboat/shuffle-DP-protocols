@@ -1,0 +1,5 @@
+workload,clients,candidates,party,expected,output,batch_size,offline_pair_wall_s,online_pair_wall_s,prep_file_bytes_before,prep_file_bytes_after,triples_consumed,bits_consumed
+selection,4,4,0,2,2,64,0.11273639323189855,0.09711093595251441,5741,4661,36,27
+selection,4,4,1,2,2,64,0.11273639323189855,0.09711093595251441,5741,4661,36,27
+distinct,4,,0,1,1,64,0.09245528280735016,0.0939150252379477,5741,4349,42,48
+distinct,4,,1,1,1,64,0.09245528280735016,0.0939150252379477,5741,4349,42,48

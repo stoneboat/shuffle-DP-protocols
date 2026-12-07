@@ -1,0 +1,8 @@
+# Local framework installs, disposable benchmarking output and private VM state
+.local/
+runs/
+Player-Data/
+Programs/
+*.key
+__pycache__/
+.ipynb_checkpoints/
