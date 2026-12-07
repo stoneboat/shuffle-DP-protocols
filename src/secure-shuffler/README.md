@@ -1,4 +1,4 @@
-# Standalone encrypted shuffler (P1)
+# Standalone encrypted shuffler
 
 Each client seals one message at a time to the analyzer’s public key. The shuffler buffers the opaque records from all clients, discards sender metadata, and returns a single permuted batch. The analyzer opens each record. All three roles run in one process for this correctness prototype. The interface follows the intermediary described by Gascón et al. and the separation of encoder, shuffler and analyzer in Cobalt. The paper’s secure aggregation and PIR protocols are separate from this transport architecture. [Gascón et al., CCS 2024, introduction](https://eprint.iacr.org/2024/870) · [Cobalt architecture](https://fuchsia.googlesource.com/cobalt/+/1c50159099b244f624f7558dbd70683d2f4f3911/README.md)
 
@@ -57,3 +57,5 @@ The single-process suite passed on PACE with GCC 12.3.0 and libsodium 1.0.18. A 
 | Batch delivery | Sizes 0, 1, 2, 3, 7 and 64, exact ciphertext and recovered-plaintext multisets, repeated submissions of the same box, distinct encryptions of the same plaintext, and reuse after flush |
 
 These checks establish the standalone feasibility needed for P2 benchmarking. They measure correctness only.
+
+For benchmark setup, measurements, and reproduction commands, see [the preflight report](PREFLIGHT.md).
