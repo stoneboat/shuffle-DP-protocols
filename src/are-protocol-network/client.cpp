@@ -1,5 +1,8 @@
 #include "net_serialize.h"
 #include "gc_protocol.h"
+#ifdef ARE_SHUFFLER_PREFLIGHT
+#include "../secure-shuffler/integration/client_sink.h"
+#endif
 #include <iostream>
 #include <cstring>
 #include <memory>
@@ -44,6 +47,19 @@ int main(int argc, char** argv) {
     // ── Phase 0: Receive partition info ──────────────────────────────────────
     PartitionInfo pi = recvPartitionInfo(io);
     assert(pi.client_id == c);
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    if (pi.shares < 2) throw std::invalid_argument("shuffler preflight requires split shares");
+    secure_shuffler::integration::ClientSink relay(io, args.host.c_str(), args.base_port + pi.num_clients + c);
+    auto* share_io = &relay;
+    auto phase_int = [&](int value) { relay.send_phase_int(io, value); };
+    auto phase_flush = [&] { relay.flush_phase(io); };
+    auto wire_id = [](int) {};  // Tags travel inside sealed share records.
+#else
+    auto* share_io = io;
+    auto phase_int = [&](int value) { sendInt(io, value); };
+    auto phase_flush = [&] { io->flush(); };
+    auto wire_id = phase_int;
+#endif
     if (args.verbose) {
         std::cout << "[Client " << c << "] Partition: inputs [" << pi.inp_start << "," << pi.inp_end << ")  gates [" << pi.gate_start << "," << pi.gate_end << ")" << "  boundary_in=" << pi.boundary_in.size() << "  boundary_out=" << pi.boundary_out.size() << "  output_wires=" << pi.output_wires.size() << std::endl;
     }
@@ -108,7 +124,7 @@ int main(int argc, char** argv) {
             }
         }
         if (n_boundary > 0) {
-            sendInt(io, n_boundary);
+            phase_int(n_boundary);
             for (int base = 0; base < n_boundary; base += 128) {
                 int count = std::min(128, n_boundary - base);
                 std::vector<std::array<PXTSenderEnc,16>> encs(count);
@@ -130,15 +146,15 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < count; i++) {
                     int wire = pi.boundary_in[base + i].first;
                     W0_wire[wire] = W0_dsts[i];
-                    sendInt(io, wire);
+                    wire_id(wire);
                     for (int j = 0; j < 16; j++) {
                         const auto& se = encs[i][j];
-                        sendBoundaryEncodingShares(io, se.ot_enc.enc1, se.ot_enc.enc2, packBoundaryMask(se.r), boundaryShareTag(c, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
+                        sendBoundaryEncodingShares(share_io, se.ot_enc.enc1, se.ot_enc.enc2, packBoundaryMask(se.r), boundaryShareTag(c, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
                     }
                 }
             }
             metrics.boundary_are_bytes += (size_t)n_boundary * 16 * 2 * ENCODED_DATA_SIZE;
-            io->flush();
+            phase_flush();
         }
     }
     recvInt(io);
@@ -189,7 +205,7 @@ int main(int argc, char** argv) {
     {
         ScopedTimer bt(metrics.boundary_time_us);
         int n_prod = (int)pi.boundary_out.size();
-        sendInt(io, n_prod);
+        phase_int(n_prod);
         for (int base = 0; base < n_prod; base += 128) {
             int count = std::min(128, n_prod - base);
             std::vector<std::array<PXTReceiverEnc,16>> encs(count);
@@ -211,11 +227,11 @@ int main(int argc, char** argv) {
             }
             for (int i = 0; i < count; i++) {
                 auto [wire, consumer] = pi.boundary_out[base + i];
-                sendInt(io, wire);
-                sendInt(io, consumer);
+                wire_id(wire);
+                wire_id(consumer);
                 for (int j = 0; j < 16; j++) {
                     const auto& re = encs[i][j];
-                    sendBoundaryEncodingShares(io, re.ot_enc.enc1, re.ot_enc.enc2, packBoundaryMask(re.s_concat), boundaryShareTag(consumer, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
+                    sendBoundaryEncodingShares(share_io, re.ot_enc.enc1, re.ot_enc.enc2, packBoundaryMask(re.s_concat), boundaryShareTag(consumer, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
                 }
             }
         }
@@ -279,13 +295,13 @@ int main(int argc, char** argv) {
         }
 
         uint64_t wire_snap_before_ot_send = io->counter;
-        sendInt(io, n_inputs);
+        phase_int(n_inputs);
         for (int i = 0; i < n_inputs; i++) {
-            sendInt(io, inp_encs[i].w);
+            wire_id(inp_encs[i].w);
             for (int j = 0; j < 16; j++) {
                 if (pi.shares > 1) {
                     ScopedTimer share_t(metrics.share_time_us);
-                    sendInputEncodingShares(io, inp_encs[i].se[j], inp_encs[i].re[j], (uint64_t)inp_encs[i].w * 16 + j, pi.shares, ot_input.getParams());
+                    sendInputEncodingShares(share_io, inp_encs[i].se[j], inp_encs[i].re[j], (uint64_t)inp_encs[i].w * 16 + j, pi.shares, ot_input.getParams());
                     metrics.share_messages += pi.shares;
                     metrics.share_bytes += pi.shares * INPUT_SHARE_BYTES;
                 } else {
@@ -299,9 +315,16 @@ int main(int argc, char** argv) {
     }
     metrics.wire_total_bytes = io->counter - wire_snap_start;
 
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    relay.finish();
+#endif
+
     // ── Send metrics ────────────────────────────────────────────────────────
     sendClientMetrics(io, metrics);
     io->flush();
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    relay.report(c, metrics, io->counter);
+#endif
 
     if (args.verbose) {
         std::cout << "[Client " << c << "] Done. garble="

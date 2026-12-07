@@ -59,3 +59,67 @@ The single-process suite passed on PACE with GCC 12.3.0 and libsodium 1.0.18. A 
 These checks establish the standalone feasibility needed for P2 benchmarking. They measure correctness only.
 
 For benchmark setup, measurements, and reproduction commands, see [the preflight report](PREFLIGHT.md).
+
+## Reproduce P2
+
+From `src/secure-shuffler/`, use the libsodium environment described above. The following creates a new CSV without overwriting the preflight run:
+
+```bash
+make test benchmark
+out=$(mktemp -d)
+./bin/benchmark --header > "$out/p2-preflight.csv"
+for rep in 1 2 3; do
+  for n in 1000 10000 100000; do
+    for bytes in 972 1932; do
+      for workers in 24 8 4 1; do
+        ./bin/benchmark "$n" "$workers" "$bytes" "$rep" >> "$out/p2-preflight.csv" || exit 1
+      done
+    done
+  done
+done
+```
+
+To regenerate the plots for that run, use the PACE notebook environment from the repository README. These commands keep rerun outputs under `$out`:
+
+```bash
+mkdir -p "$out/benchmark/csv"
+cp "$out/p2-preflight.csv" "$out/benchmark/csv/"
+cp visualize.ipynb "$out/"
+(cd "$out" && module load anaconda3/2023.03 && MPLBACKEND=Agg \
+  jupyter nbconvert --to notebook --execute --ExecutePreprocessor.kernel_name=shuffle-dp-are \
+  --output executed.ipynb visualize.ipynb)
+```
+
+The notebook reads the [raw CSV](benchmark/csv/p2-preflight.csv), takes medians across repetitions, and writes the [three figures](benchmark/fig/). Computation by component uses one worker. The throughput figure compares all worker counts.
+
+## Reproduce the P3 loopback integration
+
+The integration Makefile enables `ARE_SHUFFLER_PREFLIGHT` in its own client and evaluator builds and builds a separate relay executable. The default ARE binaries retain their original protocol. Use the mcl v3.08 and EMP-tool 0.3.0 install prefixes from the [repository build instructions](../../README.md), plus the libsodium settings above. From the repository root:
+
+```bash
+export MCL_DIR="$PWD/src/utils/mcl/install"         # or your existing absolute prefix
+export EMP_DIR="$PWD/src/utils/emp-tool/install"    # or your existing absolute prefix
+export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}  # PACE
+make -j2 -C src/secure-shuffler/integration MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
+```
+
+Set `tables` to the directory containing `lookup_12.mmap.bin` and `lookup_20.mmap.bin`. To create them if needed:
+
+```bash
+make -C src/are-protocol-network bin/gen_tables MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
+tables=$(mktemp -d)
+mkdir "$tables/bin"
+src/are-protocol-network/bin/gen_tables "$tables"
+tables="$tables/bin"
+```
+
+Run the six configurations in order with Python 3. Each run starts an evaluator/analyzer, a shuffler, and one real ARE client process per party. The harness supplies known inputs, checks the actual decoded output bits, reconciles record and frame counts across roles, and writes the logs and `gaussian.csv` in a fresh directory. Select an unused local port range with `--base-port` (each case starts 32 ports after the previous one).
+
+```bash
+work=$(mktemp -d)
+python3 src/secure-shuffler/integration/run_gaussian.py \
+  --table-dir "$tables" --out "$work/run" --base-port 27400 \
+  --clients 2 4 8 --partitions topo_bal unbal --omp 2
+```
+
+This is a single-host, semi-honest test with raw EMP TCP sockets. The runner connects to `127.0.0.1`; EMP's server implementation binds to all interfaces. Use a trusted allocation. The [preflight report](PREFLIGHT.md) explains what sender information the public ARE tags still reveal.

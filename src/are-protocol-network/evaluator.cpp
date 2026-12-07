@@ -1,6 +1,9 @@
 #include "net_serialize.h"
 #include "gc_protocol.h"
 #include "circuit_stats.h"
+#ifdef ARE_SHUFFLER_PREFLIGHT
+#include "../secure-shuffler/integration/analyzer.h"
+#endif
 #include <iostream>
 #include <fstream>
 #include <cstring>
@@ -282,6 +285,12 @@ static RunResult runProtocol(const Args& args) {
     // Compute partition (dispatched by --partition)
     GlobalPartition gp = computePartitionByMode(circ, N, args.partition_mode, args.gamma);
 
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    secure_shuffler::Analyzer analyzer;
+    const auto analyzer_key = analyzer.public_key();
+    preflight::AnalyzerBatch batch(gp, circ->num_wire, args.shares);
+#endif
+
     // Open N server connections
     if (args.verbose)
         std::cout << "[Evaluator] Waiting for " << N << " clients on ports "<< args.base_port << ".." << (args.base_port + N - 1) << std::endl;
@@ -298,6 +307,9 @@ static RunResult runProtocol(const Args& args) {
         PartitionInfo pi = makePartitionInfo(gp, circ, c);
         pi.shares = args.shares;
         sendPartitionInfo(ios[c], pi);
+#ifdef ARE_SHUFFLER_PREFLIGHT
+        ios[c]->send_data(analyzer_key.data(), analyzer_key.size());
+#endif
         ios[c]->flush();
     }
     if (args.verbose) std::cout << "[Evaluator] Partition info sent." << std::endl;
@@ -337,8 +349,13 @@ static RunResult runProtocol(const Args& args) {
     auto receive_boundary = [&](emp::NetIO* io, int consumer, int wire) {
         auto key = std::make_pair(consumer, wire);
         auto& sums = boundary_encs[key];
+#ifdef ARE_SHUFFLER_PREFLIGHT
+        for (int j = 0; j < 16; ++j)
+            batch.boundary(boundaryShareTag(consumer, wire, j, circ->num_wire), sums.bytes[j]);
+#else
         for (int j = 0; j < 16; j++) recvBoundaryEncodingShares(io, sums.bytes[j], boundaryShareTag(consumer, wire, j, circ->num_wire), args.shares);
         if (++sums.contributors != 2) return;
+#endif
         ScopedTimer timer(boundary_decode_us);
         uint8_t diff0[16], diff1[16];
         for (int j = 0; j < 16; j++) {
@@ -367,11 +384,13 @@ static RunResult runProtocol(const Args& args) {
         if (!gp.boundary_in[c].empty()) {
             int n_results = recvInt(ios[c]);
             if (n_results != (int)gp.boundary_in[c].size()) throw std::runtime_error("Boundary count mismatch");
+#ifndef ARE_SHUFFLER_PREFLIGHT
             for (const auto& [expected_wire, producer] : gp.boundary_in[c]) {
                 int wire = recvInt(ios[c]);
                 if (wire != expected_wire) throw std::runtime_error("Unexpected boundary wire");
                 receive_boundary(ios[c], c, wire);
             }
+#endif
         }
         sendInt(ios[c], 1);
         ios[c]->flush();
@@ -387,12 +406,14 @@ static RunResult runProtocol(const Args& args) {
         // ── Receive boundary producer data ───────────────────────────────
         int n_prod = recvInt(ios[c]);
         if (n_prod != (int)gp.boundary_out[c].size()) throw std::runtime_error("Boundary producer count mismatch");
+#ifndef ARE_SHUFFLER_PREFLIGHT
         for (const auto& [expected_wire, expected_consumer] : gp.boundary_out[c]) {
             int wire = recvInt(ios[c]);
             int consumer = recvInt(ios[c]);
             if (wire != expected_wire || consumer != expected_consumer) throw std::runtime_error("Unexpected boundary destination");
             receive_boundary(ios[c], consumer, wire);
         }
+#endif
 
         // ── Receive output W0 labels ─────────────────────────────────────
         int n_out = recvInt(ios[c]);
@@ -404,6 +425,9 @@ static RunResult runProtocol(const Args& args) {
 
         // ── Receive OT-ARE encodings ─────────────────────────────────────
         int n_ot = recvInt(ios[c]);
+#ifdef ARE_SHUFFLER_PREFLIGHT
+        if (n_ot != gp.inp_end[c] - gp.inp_start[c]) throw std::runtime_error("Input count mismatch");
+#else
         for (int i = 0; i < n_ot; i++) {
             int wire_id = recvInt(ios[c]);
             OTWireEncs owe;
@@ -416,11 +440,25 @@ static RunResult runProtocol(const Args& args) {
             }
             ot_encs[wire_id] = owe;
         }
+#endif
 
         // ── Receive client metrics ───────────────────────────────────────
         all_metrics[c] = recvClientMetrics(ios[c]);
     }
 
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    emp::NetIO relay("127.0.0.1", args.base_port + 2 * N, true);
+    batch.receive(relay, analyzer);
+    for (int c = 0; c < N; ++c)
+        for (const auto& edge : gp.boundary_in[c])
+            receive_boundary(nullptr, c, edge.first);
+    for (int w = 0; w < gp.total_inputs; ++w) {
+        auto& wire = ot_encs[w];
+        for (int j = 0; j < 16; ++j)
+            batch.input(uint64_t(w) * 16 + j, wire.se[j], wire.re[j]);
+    }
+    const auto decode_start = std::chrono::steady_clock::now();
+#endif
     if (!boundary_encs.empty() || boundary_transfers.size() != (size_t)totalBoundaryPins(gp)) throw std::runtime_error("Incomplete boundary encodings");
 
     if (args.verbose)
@@ -450,6 +488,9 @@ static RunResult runProtocol(const Args& args) {
         }
         memcpy(&eva_inputs[wire_id], result, 16);
     }
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    if (decode_fail) throw std::runtime_error("Shuffled input ARE decode failed");
+#endif
     if (decode_fail > 0) {
         std::cerr << "[Evaluator] OT-ARE: " << decode_ok << " ok, " << decode_fail<< " failed out of " << (ot_encs.size() * 16) << " total" << std::endl;
     }
@@ -514,6 +555,19 @@ static RunResult runProtocol(const Args& args) {
         for (int b : output_bits) std::cout << b;
         std::cout << std::endl;
     }
+
+#ifdef ARE_SHUFFLER_PREFLIGHT
+    const double decode_s = boundary_decode_us / 1e6 +
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - decode_start).count();
+    size_t direct_bytes = 0;
+    for (const auto* io : ios) direct_bytes += io->counter;
+    std::cout << "P3_ANALYZER decrypt_s=" << batch.decrypt_us / 1e6
+              << " aggregate_s=" << batch.aggregate_us / 1e6 << " decode_s=" << decode_s
+              << " payload_bytes=" << batch.payload_bytes << " records=" << batch.records
+              << " input_records=" << batch.input_records
+              << " boundary_records=" << batch.records - batch.input_records
+              << " direct_bytes=" << direct_bytes << std::endl;
+#endif
 
     // ── Build RunResult ─────────────────────────────────────────────────────
     RunResult result;
