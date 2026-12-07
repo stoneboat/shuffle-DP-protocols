@@ -79,7 +79,17 @@ For standalone measurements, the positional arguments are the output CSV and exp
 
 ## Visualize recorded results
 
-From the repository root, install the analysis packages with `python -m pip install -r requirements.txt` in your Python environment. Open the notebooks with a Jupyter frontend using that environment as the kernel.
+On PACE, run this setup script from the repository root:
+
+```bash
+bash scripts/local/install_python_pace.sh
+```
+
+The script creates the environment and notebook caches under `/tmp/python-venv/shuffle-dp-are` using packages from PACE's `anaconda3/2023.03` module. It stores only the kernel registration in your home directory. Select **Python (Shuffle DP ARE)** in Jupyter or `/tmp/python-venv/shuffle-dp-are/bin/python` in VS Code.
+
+PACE's `/tmp` is local to each node. Run the setup from a terminal on the node where your notebook will run, such as the terminal in your PACE Jupyter session. Rerun it after changing nodes or after scratch storage is cleared.
+
+On other systems, install the analysis packages with `python -m pip install -r requirements.txt` in your Python environment and select that environment in Jupyter.
 
 `visualize_network.ipynb` reads the bundled CSV and writes six PNGs under `benchmark/`. To reproduce the plots while preserving the recorded figures, open the notebook in a scratch copy:
 
@@ -89,7 +99,9 @@ mkdir "$plots/benchmark"
 cp src/are-protocol-network/visualize_network.ipynb "$plots/"
 cp src/are-protocol-network/benchmark/merged_csv_final.csv "$plots/benchmark/"
 cd "$plots"
+module load anaconda3/2023.03  # PACE
+export JUPYTER_RUNTIME_DIR=/tmp/python-venv/shuffle-dp-are/runtime  # PACE
 jupyter lab visualize_network.ipynb
 ```
 
-Install `jupyterlab` in the environment if you need the `jupyter lab` frontend. The standalone `visualize_comparison.ipynb` retains its saved plots. Re-executing it requires `comparison_results.csv` and `lcb_all_results.csv` alongside the notebook. Those two inputs are external to this checkout.
+Outside PACE, install `jupyterlab` if your environment needs that frontend. The standalone `visualize_comparison.ipynb` retains its saved plots. Re-executing it requires `comparison_results.csv` and `lcb_all_results.csv` alongside the notebook. Those two inputs are external to this checkout.
