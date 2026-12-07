@@ -1,0 +1,2 @@
+threads,secret_key_s,public_key_s,evaluation_key_s,serialize_load_s,setup_s,public_key_bytes,evaluation_key_bytes,peak_rss_kib
+12,0.000101902,0.001189061,1.312562414,0.390141599,1.703996064,16512,30212391,264116
