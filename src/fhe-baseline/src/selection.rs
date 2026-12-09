@@ -28,22 +28,30 @@ pub fn reference(votes: &[Vec<u8>], noise: &[u8]) -> u8 {
     scores.iter().position(|x| x == maximum).unwrap() as u8
 }
 
-pub fn evaluate(votes: &[Vec<FheUint8>], noise: &[u8]) -> FheUint8 {
-    assert!((1..=255).contains(&votes.len()) && (2..=256).contains(&noise.len()));
-    assert!(votes.iter().all(|vote| vote.len() == noise.len()));
+pub fn evaluate(
+    votes: &[Vec<FheUint8>],
+    candidates: usize,
+    add_noise: impl Fn(usize, FheUint10) -> FheUint10,
+) -> FheUint8 {
+    assert!((1..=768).contains(&votes.len()) && (2..=256).contains(&candidates));
+    assert!(votes.iter().all(|vote| vote.len() == candidates));
     let score = |j: usize| {
-        // A column contains bits. Its total fits in eight bits. Widen before adding
-        // the full-range noise so scores above 255 still compare correctly.
-        let count: FheUint8 = votes.iter().map(|vote| &vote[j]).sum();
-        FheUint10::cast_from(count) + u16::from(noise[j])
+        let count = if votes.len() <= 255 {
+            let narrow: FheUint8 = votes.iter().map(|vote| &vote[j]).sum();
+            FheUint10::cast_from(narrow)
+        } else {
+            let wide: Vec<_> = votes.iter().map(|vote| FheUint10::cast_from(vote[j].clone())).collect();
+            wide.iter().sum()
+        };
+        add_noise(j, count)
     };
     let mut best_score = score(0);
     let mut best_idx = FheUint8::encrypt_trivial(0u8);
-    for j in 1..noise.len() {
+    for j in 1..candidates {
         let candidate_score = score(j);
         let wins = candidate_score.gt(&best_score);
         best_idx = wins.scalar_if_then_else(j as u8, &best_idx);
-        if j + 1 < noise.len() {
+        if j + 1 < candidates {
             best_score = wins.if_then_else(&candidate_score, &best_score);
         }
     }

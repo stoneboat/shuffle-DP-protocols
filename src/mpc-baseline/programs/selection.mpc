@@ -1,14 +1,16 @@
-# Compile with ./compile.py -R 64 /path/to/selection.mpc N D
+# Compile with ./compile.py -R 64 /path/to/selection.mpc N D [NOISE_OWNER]
 from Compiler.library import print_ln, start_timer, stop_timer
 from Compiler.types import sint
 
-clients, candidates = map(int, program.args[1:])
+clients, candidates, *owners = map(int, program.args[1:])
+noise_owner = owners[0] if owners else None
 if clients < 1 or candidates < 2:
     raise ValueError("selection requires N >= 1 and D >= 2")
+if len(owners) > 1 or (noise_owner is not None and not 0 <= noise_owner < clients):
+    raise ValueError("expected at most one existing noise owner")
 
-# Fixed, shifted 8-bit test offsets in place of quantized Gumbel samples.
-offsets = (128, 130, 130, 127)
-score_bits = (clients + max(offsets)).bit_length()
+offsets = (128, 130, 130, 127) if noise_owner is None else (0,)
+score_bits = (clients + (max(offsets) if noise_owner is None else 255)).bit_length()
 
 start_timer(2)
 # Each server privately inputs its own row-major file of additive shares.
@@ -16,6 +18,9 @@ scores = [sint(offsets[j % len(offsets)]) for j in range(candidates)]
 for i in range(clients):
     for j in range(candidates):
         scores[j] += sint.get_input_from(0) + sint.get_input_from(1)
+    if i == noise_owner:
+        for j in range(candidates):
+            scores[j] += sint.get_input_from(0) + sint.get_input_from(1)
 
 # A tournament preserves the first index on a tie. Independent comparisons
 # at each level can be batched by the MP-SPDZ compiler.

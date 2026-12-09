@@ -18,8 +18,8 @@ pub fn reference(values: &[u8], noise: i8) -> i16 {
     unique as i16 + i16::from(noise)
 }
 
-pub fn evaluate(values: &[FheUint8], noise: i8) -> FheInt16 {
-    assert!((2..=255).contains(&values.len()));
+pub fn count(values: &[FheUint8]) -> FheInt16 {
+    assert!(values.len() >= 2);
     // For small batches, compare each element to all its predecessors.
     // The schedule depends only on the public length, and no sort or 256-bin
     // encrypted histogram is required. The first element always contributes 1.
@@ -33,9 +33,7 @@ pub fn evaluate(values: &[FheUint8], noise: i8) -> FheInt16 {
             FheUint8::cast_from(!seen)
         })
         .sum();
-    // The ARE sort circuit counts distinct-1. Here the encrypted result
-    // includes the +1 correction and interprets the fixed noise as signed.
-    FheInt16::cast_from(additional) + (1 + i16::from(noise))
+    FheInt16::cast_from(additional) + 1i16
 }
 
 #[cfg(test)]

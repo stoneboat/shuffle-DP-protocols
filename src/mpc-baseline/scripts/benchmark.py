@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import csv
+import json
 import os
 from pathlib import Path
 import re
@@ -14,7 +15,8 @@ import tempfile
 import time
 
 PACKAGE = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(PACKAGE / "client"), str(PACKAGE / "programs")]
+sys.path[:0] = [str(PACKAGE / "client"), str(PACKAGE / "programs"), str(PACKAGE.parents[1] / "scripts")]
+from comparison_fixtures import Fixture, WORKLOADS, fixture_path
 from ingress import stage_inputs, stage_ready_inputs
 from reference import fixture
 
@@ -49,13 +51,25 @@ def parse_server(log):
     return result
 
 
-def compile_program(framework, workspace, workload, n, d):
-    args = [workload, str(n)] + ([str(d)] if workload == "selection" else [])
-    name = "-".join(args)
+def compile_program(framework, workspace, workload, n, d, *, bit_width=8, noise_bits=8,
+                    noise_owner=None):
+    parameters = [n]
+    if workload == "selection":
+        parameters.append(d)
+    elif workload == "gausssum":
+        parameters.extend([bit_width, noise_bits])
+    elif workload == "lcb":
+        parameters.extend([d, bit_width])
+    if workload in ("gausssum", "lcb") and noise_owner is None:
+        noise_owner = 0
+    if noise_owner is not None:
+        parameters.append(noise_owner)
+    args = list(map(str, parameters))
+    name = "-".join([workload, *args])
     schedule = workspace / "Programs" / "Schedules" / (name + ".sch")
     if not schedule.exists():
         subprocess.run([sys.executable, str(framework / "compile.py"), "-R", "64",
-                        str(PACKAGE / "programs" / (workload + ".mpc")), *args[1:]],
+                        str(PACKAGE / "programs" / (workload + ".mpc")), *args],
                        cwd=workspace, check=True)
     return name
 
@@ -124,21 +138,36 @@ def execute_servers(binary, name, run, hosts, batch_size):
                 proc.wait()
     finished = time.perf_counter()
     logs = [(run / f"vm{p}.log").read_text() for p in range(2)]
-    if any(proc.returncode != 0 for proc in processes):
-        raise RuntimeError("\n".join(logs))
-    outputs = re.findall(r"^RESULT (-?\d+)$", "\n".join(logs), re.M)
+    exit_codes = [proc.returncode for proc in processes]
+    if any(code != 0 for code in exit_codes):
+        raise RuntimeError(f"Semi2k VM exit codes {exit_codes}\n" + "\n".join(logs))
+    outputs = re.findall(r"^RESULT (-?\d+(?:,-?\d+)*)$", "\n".join(logs), re.M)
     if len(outputs) != 1:
         raise RuntimeError(f"Expected a single printed release, found {outputs!r}")
     stats = [parse_server(log) for log in logs]
     for party, record in enumerate(stats):
         record["peak_rss_kib"] = int((run / f"rss{party}").read_text())
-    return int(outputs[0]), stats, finished - start, finished
+    values = [int(value) for value in outputs[0].split(",")]
+    output = values[0] if len(values) == 1 else values
+    return output, stats, finished - start, finished
 
 
 def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, batch,
-              ready_clients=False):
-    name = compile_program(framework, workspace, workload, n, d)
-    rows, expected = fixture(workload, n, d, case)
+              ready_clients=False, *, bit_width=8, noise_bits=8, noise_owner=0, shared_path=None):
+    if shared_path is None:
+        rows, expected = fixture(workload, n, d, case, bit_width=bit_width, noise_owner=noise_owner)
+        if workload in ("selection", "distinct"):
+            noise_owner = None
+    else:
+        shared = Fixture.read(shared_path)
+        if (shared.workload, len(shared.rows), shared.dimension) != (workload, n, d):
+            raise ValueError(f"Fixture dimensions do not match this trial: {shared_path}")
+        if workload in ("gausssum", "lcb") and shared.bit_width != bit_width:
+            raise ValueError(f"Fixture bit width does not match this trial: {shared_path}")
+        rows, expected, noise_owner = shared.rows, shared.expected, shared.noise_owner
+        rows[noise_owner] = rows[noise_owner] + shared.noise
+    name = compile_program(framework, workspace, workload, n, d, bit_width=bit_width,
+                           noise_bits=noise_bits, noise_owner=noise_owner)
     with tempfile.TemporaryDirectory(dir=workspace, prefix="trial-") as folder:
         run = Path(folder)
         hosts = prepare_servers(run, workspace, certs)
@@ -148,21 +177,29 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
             clients, release_time = stage_ready_inputs(rows, run / "ingress")
         else:
             clients = stage_inputs(rows, run / "ingress")
-        ingress_s = time.perf_counter() - start
+        ingress_finished = time.perf_counter()
         actual, servers, server_s, finished = execute_servers(binary, name, run, hosts, batch)
     if actual != expected:
         raise RuntimeError(f"{name}/{case}: expected {expected}, got {actual}")
-    identity = dict(workload=workload, clients=n, candidates=d if d else "",
-                    case=case, repetition=rep)
-    summary = dict(**identity, expected=expected, output=actual, batch_size=batch,
+    identity = dict(workload=workload, clients=n, candidates=d if workload == "selection" else "",
+                    case=case, repetition=rep, lcb_dimension=d if workload == "lcb" else "",
+                    bit_width=bit_width if workload in ("gausssum", "lcb") else "",
+                    noise_owner=noise_owner if noise_owner is not None else "",
+                    requested_noise_bits=noise_bits if workload == "gausssum" else "")
+    if shared_path:
+        identity["fixture_id"] = shared_path.stem
+    client_bytes = [c["app_bytes_sent"] for c in clients]
+    summary = dict(**identity, expected=json.dumps(expected), output=json.dumps(actual), batch_size=batch,
                    holder_peak_rss_kib=max(c['client_peak_rss_kib'] for c in clients),
-                   ingress_s=ingress_s, server_wall_s=server_s, e2e_s=finished - start,
+                   ingress_s=ingress_finished - start, server_wall_s=server_s, e2e_s=finished - start,
                    client_cpu_avg_ns=statistics.mean(c["client_cpu_ns"] for c in clients),
                    client_cpu_max_ns=max(c["client_cpu_ns"] for c in clients),
-                   client_app_bytes=clients[0]["app_bytes_sent"])
+                   client_app_bytes=client_bytes[0], client_app_bytes_total=sum(client_bytes),
+                   client_app_bytes_max=max(client_bytes))
     if release_time is not None:
+        summary["ready_ingress_s"] = ingress_finished - release_time
         summary["release_to_exit_s"] = finished - release_time
-    for metric in ("prep_s", "online_s", "reveal_s", "vm_setup_s", "prep_rounds",
+    for metric in ("prep_s", "online_s", "reveal_s", "inputs_compute_s", "vm_setup_s", "prep_rounds",
                    "online_rounds", "peak_rss_kib", "reported_global_mb"):
         summary[metric] = max(s[metric] for s in servers)
     for metric in ("prep_sent_mb", "online_sent_mb"):
@@ -184,8 +221,15 @@ def main():
     parser.add_argument("--mp-spdz", type=Path, required=True)
     parser.add_argument("--binary", type=Path, help="default: MP-SPDZ/semi2k-party.x")
     parser.add_argument("--output", type=Path, required=True, help="new CSV directory")
+    parser.add_argument("--fixture-dir", type=Path,
+                        help="shared fixtures for the requested workloads, sizes and repetitions")
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=WORKLOADS[:2])
     parser.add_argument("--clients", type=int, nargs="+", default=[4, 8, 16])
     parser.add_argument("--candidates", type=int, nargs="+", default=[4, 8])
+    parser.add_argument("--lcb-dimension", type=int, default=2)
+    parser.add_argument("--bit-width", type=int, default=8, help="unsigned input width for Gaussian sum and LCB")
+    parser.add_argument("--noise-bits", type=int, default=8, help="requested Gaussian noise width")
+    parser.add_argument("--noise-owner", type=int, default=0, help="Gaussian and LCB noise owner in standalone mode")
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--ready-clients", action="store_true",
                         help="synchronize independent, already-started holders at submission")
@@ -193,31 +237,54 @@ def main():
     args = parser.parse_args()
     if args.repetitions < 1 or args.batch_size < 1 or min(args.clients) < 1 or min(args.candidates) < 2:
         parser.error("repetitions, batch size and clients must be positive, with at least two candidates")
+    if "gausssum" in args.workloads and min(args.clients) < 2:
+        parser.error("Gaussian sum requires at least two clients")
+    if any(workload in args.workloads for workload in ("gausssum", "lcb")):
+        if (not args.fixture_dir and not 0 <= args.noise_owner < min(args.clients)) or not 1 <= args.bit_width <= 30:
+            parser.error("choose an existing noise owner and an input width from 1 to 30")
+    if not 1 <= args.noise_bits <= 62 or args.lcb_dimension < 1:
+        parser.error("Gaussian noise width must be 1 to 62 and the LCB dimension must be positive")
     if len(os.sched_getaffinity(0)) > 12:
         parser.error("limit the run to at most 12 assigned cores with taskset")
     mp = args.mp_spdz.resolve()
     binary = (args.binary or mp / "semi2k-party.x").resolve()
     if not binary.is_file():
         parser.error(f"VM missing: {binary}")
+    dimensions = {"selection": args.candidates, "distinct": [0], "gausssum": [0],
+                  "lcb": [args.lcb_dimension]}
+    grid = [(w, n, d, "benchmark", r) for r in range(1, args.repetitions + 1)
+            for n in args.clients for w in args.workloads for d in dimensions[w]]
+    if not args.fixture_dir and "selection" in args.workloads:
+        grid += [("selection", 4, 4, case, 1) for case in ("tie", "last", "binary")]
+    if not args.fixture_dir and "distinct" in args.workloads:
+        grid += [("distinct", 4, 0, case, 1) for case in ("equal", "unique")]
+    if not args.fixture_dir and "gausssum" in args.workloads:
+        grid += [("gausssum", min(args.clients), 0, case, 1) for case in ("lower-clamp", "upper-clamp")]
+    if not args.fixture_dir and "lcb" in args.workloads:
+        grid.append(("lcb", max(3, args.noise_owner + 1), args.lcb_dimension, "negative", 1))
+    shared_paths = {}
+    if args.fixture_dir:
+        for work, n, d, _, rep in grid:
+            path = fixture_path(args.fixture_dir, work, n, d, rep)
+            if not path.is_file():
+                parser.error(f"missing shared fixture: {path}")
+            shared_paths[work, n, d, rep] = path
     # Keep fixture inputs, private shares and server state out of the results directory.
     os.umask(0o077)
     args.output.mkdir(parents=True, exist_ok=True)
     paths = [args.output / (name + ".csv") for name in ("runs", "clients", "servers")]
     if any(path.exists() for path in paths):
         parser.error("choose a fresh output directory to preserve previous measurements")
-    grid = [(w, n, d, "benchmark", r) for r in range(1, args.repetitions + 1)
-            for n in args.clients for w, d in
-            ([("selection", d) for d in args.candidates] + [("distinct", 0)])]
-    grid += [("selection", 4, 4, case, 1) for case in ("tie", "last")]
-    grid += [("distinct", 4, 0, case, 1) for case in ("equal", "unique")]
-    grid.append(("selection", 4, 4, "binary", 1))
     with tempfile.TemporaryDirectory(prefix="semi2k-") as tmp, ExitStack() as files:
         workspace = Path(tmp)
         certs = provision(workspace)
         streams = [files.enter_context(path.open("x", newline="")) for path in paths]
         for work, n, d, case, rep in grid:
             summary, clients, servers = run_trial(mp, binary, workspace, certs, work, n,
-                                                  d, case, rep, args.batch_size, args.ready_clients)
+                                                  d, case, rep, args.batch_size, args.ready_clients,
+                                                  bit_width=args.bit_width, noise_bits=args.noise_bits,
+                                                  noise_owner=args.noise_owner,
+                                                  shared_path=shared_paths.get((work, n, d, rep)))
             for stream, rows in zip(streams, ([summary], clients, servers)):
                 write_rows(stream, rows)
             print(f"{work} N={n} D={d or '-'} {case} #{rep}: {summary['output']} "

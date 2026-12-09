@@ -61,6 +61,46 @@ For the definitions of gate, wire and fan-out counts, see [CIRCUIT_STATS.md](src
 
 ## Benchmarks
 
+### Shared inputs for ARE, MPC and FHE
+
+Generate one private fixture per workload, size and repetition. Each file stores the synthetic client rows, sampled noise, designated noise owner and expected release. Selection uses biased Gumbel codes and distinct counting uses signed Laplace codes. Gaussian sum uses ARE’s calibrated discrete Gaussian sampler. LCB uses one rounded, clipped Laplace draw of scale `ln(N)` per Fenwick node and coordinate, with one round per client. ARE and MPC accept all four workloads. The current FHE runner accepts selection and distinct. Use the same files across backends and match results by `fixture_id`.
+
+```bash
+repo="$PWD"
+fixtures="$repo/benchmark-inputs/shepherd-v1"
+python3 scripts/comparison_fixtures.py --reuse --out "$fixtures" \
+    --clients 8 16 32 64 128 --candidates 8 --repetitions 3
+
+cd "$repo/src/mpc-baseline"
+sbatch -A ACCOUNT --array=0-3 exp.slurm "$PWD/.local/mp-spdz-0.4.4" "$fixtures"
+
+cd "$repo/src/are-protocol-network"
+mkdir -p logs
+cases=()
+for n in 8 16 32 64; do
+    cases+=("$fixtures"/selection-n"$n"-d8-r*.txt "$fixtures"/distinct-n"$n"-r*.txt)
+done
+port=24000
+for fixture in "${cases[@]}"; do
+    sbatch -A ACCOUNT --cpus-per-task=12 exp.slurm --fixture "$fixture" min_max_in "$port"
+    port=$((port + 256))
+done
+
+cd "$repo/src/fhe-baseline"
+mkdir -p benchmark/phoenix
+fhe_output=$(mktemp -d "$PWD/benchmark/phoenix/shared.XXXXXX")
+RAYON_NUM_THREADS=12 srun --cpus-per-task=12 --cpu-bind=threads "$CARGO_TARGET_DIR/release/fhe-baseline" \
+    "$fhe_output/csv" fixtures "${cases[@]}"
+```
+
+Run these commands after building ARE and FHE and installing MP-SPDZ. Each ARE job on this grid needs up to 129 consecutive ports. Run FHE from a 12-core CPU allocation. Use the same CPU budget and node type for reported runs. Report per-client computation, total upload bytes, post-submission work and communication, and setup/preprocessing. Label each harness's wall-clock interval. ARE starts from a synchronized client release and uses TCP. MPC's `release_to_exit_s` starts at the holder gate and includes staging, cold server startup and live preprocessing on loopback. FHE's `online_s` measures serial local uploads, evaluation and decryption, with serialized payload bytes and no network transport. Its `eval_s` and `decrypt_s` show the post-upload computation and release separately.
+
+The ARE command defaults to two shuffled shares per contributor for cost and correctness tests. A two-contributor tag then contains four records with only six candidate subsets for either contributor. A statistically private paper configuration needs a share count derived for the actual record format, contributor count and number of tags in the evaluated circuit. The MPC share count has a different meaning. It uses one share per server and relies on the two servers being independently trusted to avoid collusion.
+
+Treat the fixtures as private benchmark data. The trusted harness sees the plaintext fixture. The designated holder supplies its noise through ARE input wires, MPC shares, or FHE ciphertexts. Sampling happens before timing and fresh protocol randomness is used for each run. These fixtures measure secure evaluation with controlled inputs. A DP deployment needs appropriate fresh noise from a party trusted to keep it secret from the output recipient, and a privacy analysis of the finite-precision mechanism.
+
+### ARE network benchmarks
+
 Run the network commands from `src/are-protocol-network/`. For repeated benchmarks, `./bin/gen_tables .` precomputes the 12- and 20-bit lookup tables in `bin/`. The mmap files let client processes share the tables. A small end-to-end run uses one evaluator and two local clients:
 
 ```bash

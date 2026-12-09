@@ -59,10 +59,11 @@ def submit(client_id, row, endpoints):
 
 def receive(endpoint, output, clients, width):
     """Collect one server's shares and write its private MP-SPDZ input in ID order."""
-    if clients < 1 or width < 1:
-        raise ValueError("clients and width must be positive")
-    wire_row = struct.Struct("!" + "q" * width)
-    size = CLIENT_ID.size + wire_row.size
+    widths = [width] * clients if isinstance(width, int) else width
+    if clients < 1 or len(widths) != clients or any(size < 1 for size in widths):
+        raise ValueError("expected a positive input width for each client")
+    wire_rows = {width: struct.Struct("!" + "q" * width) for width in set(widths)}
+    size = CLIENT_ID.size + max(row.size for row in wire_rows.values())
     rows = [None] * clients
     family, address = socket_address(endpoint)
     with socket.socket(family, socket.SOCK_DGRAM) as receiver:
@@ -73,11 +74,14 @@ def receive(endpoint, output, clients, width):
             receiver.settimeout(TIMEOUT)
             for _ in range(clients):
                 packet = receiver.recv(size + 1)
-                if len(packet) != size:
+                if len(packet) < CLIENT_ID.size:
                     raise ValueError("incorrect share datagram size")
                 client_id, = CLIENT_ID.unpack_from(packet)
                 if client_id >= clients or rows[client_id] is not None:
                     raise ValueError("unexpected or duplicate client ID")
+                wire_row = wire_rows[widths[client_id]]
+                if len(packet) != CLIENT_ID.size + wire_row.size:
+                    raise ValueError("incorrect share datagram size")
                 rows[client_id] = wire_row.unpack_from(packet, CLIENT_ID.size)
         finally:
             if family == socket.AF_UNIX:
@@ -150,8 +154,10 @@ def _ready_holders(command, endpoints, rows):
 
 
 def _stage(rows, run_dir, run_holders):
-    if not rows or not rows[0] or any(len(row) != len(rows[0]) for row in rows):
-        raise ValueError("expected nonempty, equal-width rows")
+    if not rows or any(not row for row in rows):
+        raise ValueError("expected a nonempty row for each client")
+    widths = [len(row) for row in rows]
+    width_arg = str(widths[0]) if len(set(widths)) == 1 else ",".join(map(str, widths))
     root = Path(run_dir).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Linux filesystem Unix-socket addresses have a 108-byte pathname limit.
@@ -165,7 +171,7 @@ def _stage(rows, run_dir, run_holders):
                 directory.mkdir(mode=0o700)
                 output = directory / f"Input-P{party}-0"
                 receivers.append(subprocess.Popen(command + [
-                    "receive", endpoint, str(output), str(len(rows)), str(len(rows[0]))
+                    "receive", endpoint, str(output), str(len(rows)), width_arg
                 ]))
             deadline = time.monotonic() + TIMEOUT
             while not all(Path(addr).is_socket() for addr in endpoints):
@@ -211,7 +217,7 @@ def main():
     collector.add_argument("endpoint")
     collector.add_argument("output")
     collector.add_argument("clients", type=int)
-    collector.add_argument("width", type=int)
+    collector.add_argument("width", help="one row width, or comma-separated widths in client-ID order")
     args = parser.parse_args()
     os.umask(0o077)
     if args.action == "submit":
@@ -224,7 +230,8 @@ def main():
             os.close(gate_fd)
         print(json.dumps(submit(args.client_id, row, args.endpoints)))
     else:
-        receive(args.endpoint, args.output, args.clients, args.width)
+        widths = [int(width) for width in args.width.split(",")]
+        receive(args.endpoint, args.output, args.clients, widths[0] if len(widths) == 1 else widths)
 
 
 if __name__ == "__main__":

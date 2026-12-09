@@ -1,0 +1,40 @@
+# Compile with ./compile.py -R 64 /path/to/lcb.mpc N D K NOISE_OWNER
+from Compiler.library import print_ln, start_timer, stop_timer
+from Compiler.types import regint, sint
+
+clients, dimension, bit_width, noise_owner = map(int, program.args[1:])
+if clients < 1 or dimension < 1 or not 1 <= bit_width <= 30 or not 0 <= noise_owner < clients:
+    raise ValueError("invalid LCB dimensions or noise owner")
+stats = dimension + dimension * dimension
+max_prefix = clients * ((1 << bit_width) - 1)
+max_noise = clients.bit_length() * (1 << (bit_width - 1))
+if max_prefix + max_noise >= (1 << 63):
+    raise ValueError("LCB prefixes must fit the signed 64-bit ring")
+
+
+def read_vector():
+    return sint.get_input_from(0, size=stats) + sint.get_input_from(1, size=stats)
+
+
+start_timer(2)
+data = []
+for client in range(clients):
+    data.append(read_vector())
+    if client == noise_owner:
+        node_noise = [read_vector() for _ in range(clients)]
+
+# Each prefix uses the same noise vector whenever its Fenwick cover reuses a node.
+prefix = sint(0, size=stats)
+prefix_noise = [sint(0, size=stats)]
+noisy_prefixes = []
+for t in range(1, clients + 1):
+    prefix = prefix + data[t - 1]
+    prefix_noise.append(node_noise[t - 1] + prefix_noise[t & (t - 1)])
+    noisy_prefixes.append(prefix + prefix_noise[t])
+stop_timer(2)
+
+start_timer(1)
+output = [row.reveal() for row in noisy_prefixes]
+stop_timer(1)
+print_ln('RESULT ' + ','.join(['%s'] * (clients * stats)),
+         *(regint(row[j]) for row in output for j in range(stats)))

@@ -3,6 +3,7 @@
 .claude
 .idea
 logs/
+/benchmark-inputs/
 
 # Notebook and Python environments
 .ipynb_checkpoints/

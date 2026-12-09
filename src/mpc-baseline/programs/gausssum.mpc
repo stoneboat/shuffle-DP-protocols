@@ -1,0 +1,31 @@
+# Compile with ./compile.py -R 64 /path/to/gausssum.mpc N K NB NOISE_OWNER
+from Compiler.library import print_ln, start_timer, stop_timer
+from Compiler.types import regint, sint
+
+clients, bit_width, requested_noise_bits, noise_owner = map(int, program.args[1:])
+if clients < 2 or not 1 <= bit_width <= 30 or not 0 <= noise_owner < clients:
+    raise ValueError("invalid Gaussian sum dimensions or noise owner")
+
+limit = clients * ((1 << bit_width) - 1)
+noise_bits = max(requested_noise_bits, limit.bit_length() + 1)
+if not 1 <= requested_noise_bits <= 62 or noise_bits > 62:
+    raise ValueError("Gaussian sum and signed noise must fit the 64-bit ring")
+
+start_timer(2)
+total = sint(0)
+for client in range(clients):
+    total += sint.get_input_from(0) + sint.get_input_from(1)
+    if client == noise_owner:
+        total += sint.get_input_from(0) + sint.get_input_from(1)
+
+# Match the ARE release by clamping the signed result to the valid sum range.
+width = noise_bits + 1
+negative = total.less_than(0, bit_length=width)
+above_limit = total.greater_than(limit, bit_length=width)
+bounded = negative.if_else(0, above_limit.if_else(limit, total))
+stop_timer(2)
+
+start_timer(1)
+output = bounded.reveal()
+stop_timer(1)
+print_ln('RESULT %s', regint(output))

@@ -4,7 +4,12 @@ import csv
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from comparison_fixtures import Fixture
 
 
 def wait_until(condition, children, deadline):
@@ -29,7 +34,7 @@ def read_metrics(out, role, prefix):
     return dict(field.split("=", 1) for field in lines[0].split()[1:])
 
 
-def collect_results(out, sync, client_roles, csv_path, metadata):
+def collect_results(out, sync, client_roles, csv_path, metadata, fixture=None, fixture_id=None):
     n, circuit, width, partition, _ = metadata
     online = read_metrics(out, "analyzer", "ARE_ONLINE")
     evaluator = read_metrics(out, "analyzer", "P3_ANALYZER")
@@ -48,6 +53,18 @@ def collect_results(out, sync, client_roles, csv_path, metadata):
         "client_to_relay_bytes": ingress, "relay_to_evaluator_bytes": egress,
         "client_to_evaluator_bytes": direct, "total_communication_bytes": ingress + egress + direct,
     }
+    prefix = "[Evaluator] Output bits:"
+    outputs = [line for line in (out / "analyzer.log").read_text().splitlines() if line.startswith(prefix)]
+    if fixture is not None:
+        if len(outputs) != 1:
+            raise RuntimeError("Expected exactly one ARE output for the fixture")
+        observed = fixture.decode_are_output(outputs[0][len(prefix):].strip())
+        if observed != fixture.expected:
+            raise RuntimeError(f"{fixture_id}: expected {fixture.expected}, got {observed}")
+        row.update(fixture_id=fixture_id, candidates=fixture.dimension if circuit == "select" else 0,
+                   expected=fixture.expected, output=observed)
+        if circuit == "lcb":
+            row["lcb_dimension"] = fixture.dimension
     with (out / "online.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=row, lineterminator="\n")
         writer.writeheader()
@@ -58,12 +75,11 @@ def collect_results(out, sync, client_roles, csv_path, metadata):
             if i == 0:
                 file.write(header + "\n")
             file.write(values + "\n")
-    for line in (out / "analyzer.log").read_text().splitlines():
-        if line.startswith("[Evaluator] Output bits:"):
-            print(line, flush=True)
+    for line in outputs:
+        print(line, flush=True)
 
 
-def run(args):
+def run(args, fixture=None):
     out = args.out.resolve()
     out.mkdir(mode=0o700, parents=True)
     csv_path = args.csv or out / "clients.csv"
@@ -122,7 +138,8 @@ def run(args):
                 child.kill()
         for child in children.values():
             child.wait()
-    collect_results(out, sync, client_roles, csv_path, metadata)
+    collect_results(out, sync, client_roles, csv_path, metadata, fixture,
+                    args.fixture.stem if fixture else None)
 
 
 def main():
@@ -131,18 +148,37 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parent / "bin")
     parser.add_argument("--setup-dir", type=Path, help="reuse files produced by bin/setup")
-    parser.add_argument("--inputs-dir", type=Path, help="one client-N.txt file per client")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--inputs-dir", type=Path, help="one client-N.txt file per client")
+    inputs.add_argument("--fixture", type=Path, help="shared comparison fixture")
+    parser.add_argument("--fixture-partition", default="min_max_in")
+    parser.add_argument("--fixture-shares", type=int, default=2)
     parser.add_argument("--csv", type=Path, help="per-client CSV destination")
     parser.add_argument("--timeout", type=int, default=7200)
     parser.add_argument("setup_options", nargs=argparse.REMAINDER, help="options for bin/setup after --")
     args = parser.parse_args()
     if args.setup_options[:1] == ["--"]:
         args.setup_options.pop(0)
+    if args.fixture and (args.setup_dir or args.setup_options):
+        parser.error("--fixture supplies the setup options, use --fixture-partition or --fixture-shares to tune ARE")
     if args.setup_dir and args.setup_options:
         parser.error("Use either --setup-dir or setup options after --")
     args.bin_dir = args.bin_dir.resolve()
     try:
-        run(args)
+        if args.fixture:
+            fixture = Fixture.read(args.fixture)
+            circuit = "select" if fixture.workload == "selection" else fixture.workload
+            with tempfile.TemporaryDirectory(prefix="are-fixture-") as directory:
+                args.inputs_dir = Path(directory)
+                owners = fixture.write_are_inputs(args.inputs_dir)
+                args.setup_options = [
+                    "--circuit", circuit, "--clients", str(len(fixture.rows)), "--K", str(fixture.bit_width),
+                    "--NB", "8", "--D", str(fixture.dimension or 2), "--partition", args.fixture_partition,
+                    "--shares", str(args.fixture_shares), "--input-owners", owners,
+                ]
+                run(args, fixture)
+        else:
+            run(args)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}. Run directory: {args.out}\n")
 

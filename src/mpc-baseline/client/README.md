@@ -14,7 +14,7 @@ For simultaneous submissions, `ingress.stage_ready_inputs(rows, run_dir)` return
 
 An interval starting at this release excludes interpreter launch, row delivery and waiting at the local start gate. It includes scheduling contention for the assigned cores, client share generation and transmission, collector ordering and staging, per-process reporting and termination. Continuing the same wall clock through output release includes VM launch and the selected MPC run. These costs describe co-located, already-running clients. The original serial launch path measures a separate cold-harness scenario.
 
-For independent processes, start one receiver per server with an unused socket path and a private output directory. The final two arguments are the expected client count and row width.
+For independent processes, start one receiver per server with an unused socket path and a private output directory. The final two arguments are the expected client count and row width. The receiver also accepts a comma-separated list of public row widths in client-ID order. For Gaussian sum and LCB, the noise owner appends its noise words to its data row and still sends one datagram to each server.
 
 ```bash
 python3 client/ingress.py receive "$socket0" "$dir0/Input-P0-0" 2 1 &

@@ -10,22 +10,7 @@
 
 set -euo pipefail
 
-if (( $# != 5 )); then
-    echo "Usage: sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT" >&2
-    exit 2
-fi
-circuit="$1"
-clients="$2"
-gate_partition="$3"
-owners_dir="$4"
-base_port="$5"
-
 cd "$SLURM_SUBMIT_DIR"
-owners_file="$owners_dir/$circuit-$clients.txt"
-if [[ ! -r "$owners_file" ]]; then
-    echo "Missing ownership file: $owners_file" >&2
-    exit 1
-fi
 for file in bin/setup bin/client bin/evaluator bin/relay; do
     if [[ ! -x "$file" ]]; then
         echo "Build the network programs first: missing $file" >&2
@@ -39,12 +24,34 @@ for file in bin/lookup_12.mmap.bin bin/lookup_20.mmap.bin; do
     fi
 done
 
+output_dir="benchmark/phoenix"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+if [[ "${1:-}" == --fixture ]] && (( $# == 4 )); then
+    fixture_name="${2##*/}"
+    srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 run_experiment.py \
+        --out "$output_dir/${fixture_name%.txt}-$3-$SLURM_JOB_ID" \
+        --port "$4" --fixture "$2" --fixture-partition "$3" --fixture-shares "${SHARES:-2}"
+    exit
+fi
+if (( $# != 5 )); then
+    echo "Usage: sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT" >&2
+    echo "   or: sbatch -A ACCOUNT exp.slurm --fixture FIXTURE GATE_PARTITION BASE_PORT" >&2
+    exit 2
+fi
+circuit="$1"
+clients="$2"
+gate_partition="$3"
+owners_file="$4/$circuit-$clients.txt"
+base_port="$5"
+if [[ ! -r "$owners_file" ]]; then
+    echo "Missing ownership file: $owners_file" >&2
+    exit 1
+fi
+
 K="${K:-8}"
 D="${D:-2}"
 NB="${NB:-8}"
 SHARES="${SHARES:-2}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
-output_dir="benchmark/phoenix"
 mkdir -p "$output_dir"
 run="$output_dir/$circuit-$clients-$gate_partition-$SLURM_JOB_ID"
 

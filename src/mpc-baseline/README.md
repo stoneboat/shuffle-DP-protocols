@@ -1,10 +1,10 @@
 # Outsourced secret-sharing MPC baseline
 
-Two MP-SPDZ Semi2k servers evaluate selection and distinct counting after the data holders have disconnected. Every holder sends one additive share to each server in a single application round. The package contains the programs, external input adapters, correctness oracles and PACE measurements. [Preflight results and assessment](PREFLIGHT.md)
+Two MP-SPDZ Semi2k servers evaluate selection, distinct counting, Gaussian sum, or linear contextual bandit statistics after the data holders have disconnected. Every holder sends one additive share to each server in a single application round. The package contains the programs, external input adapters, correctness oracles and PACE preflight measurements for selection and distinct counting. [Preflight results and assessment](PREFLIGHT.md)
 
 ## Reproduce the measurements
 
-Run the following in `src/mpc-baseline` of the `experiment/mpc-baseline` worktree. The measured build is the official MP-SPDZ v0.4.4 Linux-adx release. The installer checks the archive and VM SHA-256 digests and retains the compiler, licenses and Semi2k VM. It needs x86-64 Linux with AES, AVX2, BMI2 and ADX. The runner uses Python 3.9+, OpenSSL, GNU time and two local TCP listeners. On this PACE allocation the MPC experiment used cores 12–23. Substitute an assigned CPU set of at most 12 cores on other hosts. [Pinned release](https://github.com/data61/MP-SPDZ/releases/tag/v0.4.4)
+Run the following in `src/mpc-baseline`. The measured build is the official MP-SPDZ v0.4.4 Linux-adx release. The installer checks the archive and VM SHA-256 digests and retains the compiler, licenses and Semi2k VM. It needs x86-64 Linux with AES, AVX2, BMI2 and ADX. The runner uses Python 3.9+, OpenSSL, GNU time and two local TCP listeners. On this PACE allocation the MPC experiment used cores 12–23. Substitute an assigned CPU set of at most 12 cores on other hosts. [Pinned release](https://github.com/data61/MP-SPDZ/releases/tag/v0.4.4)
 
 ```bash
 scripts/install_mpspdz.sh .local/mp-spdz-0.4.4
@@ -18,7 +18,39 @@ taskset -c 16-17 python3 scripts/measure_traffic.py --mp-spdz "$mpc_release" \
     --output runs/transport.csv
 ```
 
-Choose fresh output paths when repeating the commands. The benchmark compiles the two `.mpc` files with `-R 64` in a temporary workspace and checks every release against Python. Each trial has fresh shares, disjoint server working directories and fresh preprocessing. Certificates and bytecode are prepared before the timed interval. The two VMs run with `-N 2 -p PARTY -ip HOSTFILE -e -v -b 1000 -IF PRIVATE_PREFIX PROGRAM`. Two servers are the only MPC parties, for all client counts.
+Choose fresh output paths when repeating the commands. The benchmark compiles the selected `.mpc` files with `-R 64` in a temporary workspace and checks every release against Python. Each trial has fresh shares, disjoint server working directories and fresh preprocessing. Certificates and bytecode are prepared before the timed interval. The two VMs run with `-N 2 -p PARTY -ip HOSTFILE -e -v -b 1000 -IF PRIVATE_PREFIX PROGRAM`. Two servers are the only MPC parties, for all client counts.
+
+### Submit the four MPC workloads on Phoenix
+
+Generate or extend the shared input directory with [the repository comparison commands](../../README.md#shared-inputs-for-are-mpc-and-fhe). From `src/mpc-baseline`, submit all four jobs after installing MP-SPDZ.
+
+```bash
+sbatch -A ACCOUNT --array=0-3 exp.slurm "$PWD/.local/mp-spdz-0.4.4" "$fixtures"
+```
+
+Array tasks `0` through `3` run selection, distinct counting, Gaussian sum and LCB respectively, on one node per task. Defaults are `8 16 32 64 128` clients, three repetitions, eight selection candidates, eight-bit Gaussian and LCB data, and LCB dimension two. The fixture specifies the noise owner. Set `MPC_CLIENT_COUNTS`, `MPC_REPETITIONS`, `MPC_SELECTION_CANDIDATES`, `MPC_BIT_WIDTH` and `MPC_LCB_DIMENSION` when using a different grid.
+
+Omitting the fixture directory for `--array=2-3` selects the standalone deterministic preflight for Gaussian sum and LCB. `MPC_NOISE_BITS` sets the minimum Gaussian arithmetic width. The shared sampler calibrates noise from the client count and input width.
+
+Each array task writes `runs.csv`, `clients.csv`, and `servers.csv` under `benchmark/phoenix/<array-job-id>/<workload>/`. Set `MPC_OUTPUT_DIR` to change the base directory. `--ready-clients` releases pre-launched holders together. `ready_ingress_s` starts at that release and ends when the private shares have been staged. `release_to_exit_s` continues through both VM exits. The two servers start after staging, so this interval includes VM startup and live preprocessing.
+
+#### MPC changes by source line
+
+| Source lines | Change in the comparison path |
+|---|---|
+| [benchmark.py, 55–74](scripts/benchmark.py#L55) | Add the public noise-owner ID to the compiler arguments and schedule name. Different owner positions consume the private input stream in a different order. |
+| [benchmark.py, 156–171](scripts/benchmark.py#L156) | Read the shared fixture, check its workload and dimensions, and append the noise to the owner's row before the existing input stage. |
+| [selection.mpc, 5–13](programs/selection.mpc#L5) | Validate the optional owner ID and size the comparison for a maximum noisy score of `N + 255`. |
+| [selection.mpc, 17–23](programs/selection.mpc#L17) | Read the two shares of each vote. Immediately after the owner's vote, read the shares of one unsigned noise code per candidate. The existing tournament opens the smallest winning index. |
+| [distinct.mpc, 5–18](programs/distinct.mpc#L5) | Validate the owner, read one shared byte per holder and read a shared signed noise value from the owner's row. |
+| [distinct.mpc, 31–37](programs/distinct.mpc#L31) | Add the private offset to the distinct count before opening the signed result. |
+| [gausssum.mpc, 14–29](programs/gausssum.mpc#L14) | Add the owner’s signed secret noise to the sum and clamp before opening the scalar release. |
+| [lcb.mpc, 19–37](programs/lcb.mpc#L19) | Read the owner’s private node vectors once, reuse them in the Fenwick prefixes and open the signed result vector. |
+| [benchmark.py, 181–207](scripts/benchmark.py#L181) | Check the release and attach the fixture ID and owner to the trial, holder and server records. Use `client_app_bytes_total` for traffic across all holders and `client_app_bytes_max` for the largest holder upload. `client_app_bytes` is holder zero's upload. |
+| [benchmark.py, 223–289](scripts/benchmark.py#L223) | Accept `--fixture-dir`, resolve the requested workload, dimensions and repetition to files, and check every required path before starting the grid. |
+| [exp.slurm](exp.slurm#L4) | Route all four tasks to the shared fixture directory with five default client counts, a fresh per-job result directory and synchronized client submission. |
+
+The existing [ingress receiver](client/ingress.py#L60) accepts a width per holder. Its [staging code](client/ingress.py#L156) already supports a longer noise-owner row. The Gaussian-sum, LCB and vector-output changes in this working tree predate the shared-fixture path.
 
 ### Build and test physically separate preprocessing
 
@@ -36,8 +68,12 @@ This check first runs `semi2k-offline.x` on both servers. After that pair exits,
 
 ## Mechanisms and inputs
 
+The shared-fixture mode appends the noise to the designated holder's staged row. The two servers input shares of each noise coordinate, and the compiled program adds the resulting secret values in the ring before opening the result. The fixed offsets below describe the original preflight mode.
+
 - **Selection.** Each holder contributes a binary vector of width `d`. The benchmark uses the one-hot votes from the ARE experimental model, and the correctness suite includes a general binary-vector case. The program privately sums each column, adds fixed shifted offsets `[128, 130, 130, 127]` repeated across candidates, and uses an arithmetic comparison tournament. A strict comparison gives ties to the lowest index. The only public result is the zero-based winner. [ARE circuit](../are-protocol/circuits/build_dp_selection.h) · [MPC program](programs/selection.mpc)
 - **Distinct elements.** Each holder contributes an unsigned byte. The program uses bounded secret equality and a balanced product to mark the first occurrence of each value. It sums the marks, adds the signed test offset `−2`, and opens the noisy count. The ARE sort circuit omits the first element and emits the noisy count in two’s complement. Decode that signed result and add `1` to recover the application release. The MPC program computes that release directly and makes `N(N−1)/2` equality tests. [ARE circuit](../are-protocol/circuits/build_distinct_elements.h) · [MPC program](programs/distinct.mpc)
+- **Gaussian sum.** Each holder submits one unsigned value. The designated holder appends a signed noise value to its row. The program adds that value under MPC and opens the result clamped to `[0, N × (2^K − 1)]`, matching the ARE circuit. [MPC program](programs/gausssum.mpc)
+- **Linear contextual bandits.** Each holder supplies one round of `d + d²` unsigned sufficient statistics in the ARE order. The designated holder appends `N` signed noise vectors of the same width in Fenwick-node order. The program opens the signed noisy prefixes in round order and reuses a node’s noise across prefixes that cover it. The benchmark sets the horizon to the client count. [MPC program](programs/lcb.mpc) · [Plaintext oracles](programs/reference.py)
 
 Each holder obtains a fresh OS-random 64-bit mask per coordinate. The two collectors stage independently received shares in the supported MP-SPDZ private input format. The VMs call `sint.get_input_from(party)` and add the two private values inside MPC. The standard external-client protocol obtains masks from the servers before the holder can send its masked inputs. Staging decouples submission from VM startup and eliminates that dependency. The measured collectors use local Unix datagrams. The adapter also accepts IPv4 endpoints on pre-established private authenticated channels. [Client protocol and commands](client/README.md) · [Upstream external-client interface](https://mp-spdz.readthedocs.io/en/stable/client-interface.html)
 
@@ -58,6 +94,7 @@ taskset -c 12-15 python3 checks/compare_are.py --checker /tmp/mpc-baseline-are-c
 ## Read the data
 
 - [runs.csv](benchmark/csv/runs.csv) has one row per trial, the expected and actual releases, client CPU summaries, ingress wall time, cold server wall time and end-to-end wall time.
+- The Phoenix `runs.csv` also includes total and peak client upload bytes, maximum VM setup, preprocessing, online, input-and-computation, and reveal timers across the parties, plus phase bytes and rounds. The `inputs_compute_s` and `reveal_s` workload timers overlap the VM phase timers. LCB releases are flattened JSON arrays in the `expected` and `output` columns.
 - [Synchronized-holder runs](benchmark/csv/ready/runs.csv) additionally report `release_to_exit_s` from the simultaneous release of pre-launched holders through both VM exits. The local harness gate only schedules the public fixture. The collectors receive the same two-message-per-holder protocol. This directory also has per-holder and per-server rows.
 - [clients.csv](benchmark/csv/clients.csv) has one row per external holder, including sharing/framing CPU time, submission elapsed time, application bytes sent and process RSS. [servers.csv](benchmark/csv/servers.csv) has each party's native phase statistics, timed final reveal, setup time and GNU time peak RSS.
 - [transport.csv](benchmark/csv/transport.csv) counts actual bidirectional TCP stream bytes in separate proxy-assisted runs. [file_preprocessing.csv](benchmark/csv/file_preprocessing.csv) records the native separate-phase checks, including timed pairs, file sizes and consumed material.

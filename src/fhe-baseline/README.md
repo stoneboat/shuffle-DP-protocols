@@ -38,6 +38,14 @@ taskset -c 0-11 "$binary" "$run_root/selection" selection 4 8
 taskset -c 0-11 "$binary" "$run_root/distinct" distinct 8
 ```
 
+For the three-way experiment, pass the [shared fixtures](../../README.md#shared-inputs-for-are-mpc-and-fhe) to the release binary.
+
+```bash
+taskset -c 0-11 "$binary" "$run_root/shared" fixtures "$fixtures"/selection-*.txt "$fixtures"/distinct-*.txt
+```
+
+The designated holder packs the encrypted noise into its single upload. The evaluator adds encrypted unsigned Gumbel codes before argmax, or sign-extends and adds the encrypted Laplace code before releasing distinct count. It accepts binary selection vectors, widens selection sums before eight-bit overflow at 256 clients, and supports selection fixture sizes up to 768 clients with 10-bit noisy scores. Distinct counting still uses one comparison per pair. Start with 32 clients and pilot 64 before a larger distinct sweep. The CSV includes `fixture_id`, `upload_bytes_total` and `upload_bytes_max` to account for the larger noise-owner upload.
+
 Open `visualize.ipynb` in a Jupyter kernel with pandas and matplotlib. By default it reads the committed CSVs and writes `benchmark/fig/preflight.png`. With the existing PACE analysis kernel, this command plots a fresh run into the same temporary experiment directory.
 
 ```bash
@@ -57,7 +65,7 @@ taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg \
 - **Selection.** Sum each column of encrypted votes, widen the count before adding each eight-bit biased noise code, then compare and conditionally update the winning index. Strict greater-than keeps the lowest index on ties. The reference ARE sampler uses Gumbel scale 2 at ε = 1, adds 128, rounds and clips to [0, 255]. Fixtures use the first D codes of `[129, 127, 130, 126, 128, 128, 129, 131]`. The output is a zero-based index carried in a native encrypted byte. [ARE circuit](../are-protocol/circuits/build_dp_selection.h) · [ARE sampler](../are-protocol-network/evaluator.cpp)
 - **Distinct elements.** Each client contributes an unsigned byte. For each position after the first, use encrypted equality against every predecessor, OR the matches, and sum the indicators for a first occurrence. This takes n(n−1)/2 comparisons with a data-independent schedule. It is intended for small n. Add the signed noise and return a single encrypted 16-bit count, including negative results. ARE samples unit-scale Laplace noise at ε = 1, rounds and clips to [−128, 127], then encodes it in two’s complement. Its sort circuit emits `(distinct − 1) + z` in two’s complement. Decode that signed result and add `1` to match the encrypted application release. The FHE fixture uses z = −4. [ARE sort circuit](../are-protocol/circuits/build_distinct_elements.h) · [ARE benchmark sampler](../are-protocol-network/setup.cpp)
 
-The deterministic noise values check the computation and make the references reproducible. The timed evaluator uses noise scalars in the clear. The run measures neither private noise generation nor encrypted-noise transport. A full DP experiment must settle the noise source, trust model, discretization and release policy.
+The original preflight commands use public deterministic offsets. The shared-fixture command times encryption, expansion and encrypted arithmetic on the noise. The key holder still performs ordinary final decryption in the single-process harness. A deployment that requires hiding intermediate information from the decryptor needs a justified output-sanitization and decryption protocol. [Preflight security scope](PREFLIGHT.md#security-and-remaining-work)
 
 ## Parameters and measurements
 
@@ -67,7 +75,7 @@ TFHE-rs **1.4.3** uses its CPU integer backend with versioned V1_4 parameter ali
 
 `preflight.csv` records one row per checked case. `input_bits` is the ballot width or the distinct input width. Client time includes local validation, packed public-key encryption, and serialization. `eval_s` includes input deserialization, expansion, encrypted computation, and output serialization. `decrypt_s` includes output deserialization and decryption. All clients run sequentially in the harness, so `online_s` covers their cumulative work plus evaluation and decryption. Setup, warm-up, fixture creation, reference computation, and CSV writing occur outside this interval.
 
-Upload, output and key sizes are actual lengths of serialized buffers. Multiply `upload_bytes_per_client` by `clients` for total client uploads. Transport headers, network latency, key distribution fan-out and bandwidth are outside these measurements. Linux `VmHWM` is cumulative for the complete process, including setup and earlier cases.
+Upload, output and key sizes are actual lengths of serialized buffers. `upload_bytes_per_client` gives the size for a data-only holder. `upload_bytes_total` includes the holder that also supplies noise. Transport headers, network latency, key distribution fan-out and bandwidth are outside these measurements. Linux `VmHWM` is cumulative for the complete process, including setup and earlier cases.
 
 ## Optional check against the original ARE circuits
 
