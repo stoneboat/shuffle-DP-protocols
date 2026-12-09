@@ -94,14 +94,16 @@ The notebook reads the [raw CSV](benchmark/csv/p2-preflight.csv), takes medians 
 
 ## Reproduce the P3 loopback integration
 
-The integration Makefile enables `ARE_SHUFFLER_PREFLIGHT` in its own client and evaluator builds and builds a separate relay executable. The default ARE binaries retain their original protocol. Use the mcl v3.08 and EMP-tool 0.3.0 install prefixes from the [repository build instructions](../../README.md), plus the libsodium settings above. From the repository root:
+The network Makefile builds setup, client, evaluator, and relay together. The integration Makefile delegates to the network build. Use the mcl v3.08 and EMP-tool 0.3.0 install prefixes from the [repository build instructions](../../README.md), plus the libsodium settings above. From the repository root:
 
 ```bash
 export MCL_DIR="$PWD/src/utils/mcl/install"         # or your existing absolute prefix
 export EMP_DIR="$PWD/src/utils/emp-tool/install"    # or your existing absolute prefix
 export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}  # PACE
-make -j2 -C src/secure-shuffler/integration MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
+make -j2 -C src/are-protocol-network MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
 ```
+
+Setup writes the public partition and encryption key before the roles start. Each client sends its garbled circuit and final decoding bits to the evaluator and its encrypted shares to the relay. The relay forwards one mixed batch to the evaluator. The timing window runs from client encoding through decoding the result.
 
 Set `tables` to the directory containing `lookup_12.mmap.bin` and `lookup_20.mmap.bin`. To create them if needed:
 
@@ -113,7 +115,7 @@ src/are-protocol-network/bin/gen_tables "$tables"
 tables="$tables/bin"
 ```
 
-Run the six configurations in order with Python 3. Each run starts an evaluator/analyzer, a shuffler, and one real ARE client process per party. The harness supplies known inputs, checks the actual decoded output bits, reconciles record and frame counts across roles, and writes the logs and `gaussian.csv` in a fresh directory. Select an unused local port range with `--base-port` (each case starts 32 ports after the previous one).
+Run the six configurations in order with Python 3. Each run starts an evaluator/analyzer, a shuffler, and one real ARE client process per party. The harness writes an `--input-owners` file with one client ID per input wire, supplies each client its own test bits in wire order, checks the decoded output, and reconciles the record and byte counts. Client 0 supplies the fixed noise and constant for this test. For manual runs supply the ownership file and exactly the owned bits to each client. Select an unused local port range with `--base-port` (each case starts 32 ports after the previous one).
 
 ```bash
 work=$(mktemp -d)

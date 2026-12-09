@@ -8,21 +8,18 @@
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include <cstdint>
+#include <cstdlib>
 #include <cassert>
+#include <filesystem>
+#include <fstream>
+#include <time.h>
+#include <unistd.h>
 #include <stdexcept>
 #include "ot/rabin_ot_are.h"
 #include "ot/string_ot_are.h"
 #include "ot/permxor_are.h"
 #include "metrics.h"
-
-inline void deriveDeltaAndSeed(emp::block& delta, emp::block& mitccrh_seed) {
-    emp::block fixed = emp::makeBlock(0x50524F544F434F4CULL, 0x4152455F44454C54ULL);
-    emp::PRG prg(&fixed);
-    emp::block blocks[2];
-    prg.random_block(blocks, 2);
-    delta = emp::set_bit(blocks[0], 0);
-    mitccrh_seed = blocks[1];
-}
 
 // ── Message types ────────────────────────────────────────────────────────────
 enum MsgType : uint32_t {
@@ -54,8 +51,6 @@ struct PartitionInfo {
     int num_gates;
     int out_n;
     int out_base;
-    int inp_start;
-    int inp_end;
     int gate_start;
     int gate_end;
 
@@ -68,8 +63,8 @@ struct PartitionInfo {
 
     // Full gate data for this client's gate range: 4 ints per gate
     std::vector<int> gate_data;
-    // Wire partition array (full, needed for boundary detection during garbling)
-    std::vector<int> wire_partition;
+    std::vector<int> owned_inputs, garbled_inputs;
+    std::vector<std::pair<int, int>> input_selections;
 };
 
 // ── Compute partition (extracted from gc_protocol.h runProtocol) ─────────────
@@ -571,6 +566,51 @@ inline int totalBoundaryPins(const GlobalPartition& gp) {
     return s;
 }
 
+struct ShuffledInputs {
+    std::vector<std::vector<int>> owned, garbled;
+    std::vector<std::vector<std::pair<int, int>>> selections;
+};
+
+inline ShuffledInputs planShuffledInputs(GlobalPartition& gp, const emp::BristolFormat& circ,
+                                         const std::vector<int>& owners) {
+    ShuffledInputs plan;
+    plan.owned.resize(gp.num_clients);
+    plan.garbled.resize(gp.num_clients);
+    plan.selections.resize(gp.num_clients);
+    for (int w = 0; w < gp.total_inputs; ++w)
+        plan.owned[owners.at(w)].push_back(w);
+    for (int c = 0; c < gp.num_clients; ++c) {
+        auto primary = [&](const auto& edge) { return edge.first < gp.total_inputs; };
+        auto& in = gp.boundary_in[c];
+        auto& out = gp.boundary_out[c];
+        in.erase(std::remove_if(in.begin(), in.end(), primary), in.end());
+        out.erase(std::remove_if(out.begin(), out.end(), primary), out.end());
+
+        std::set<int> inputs;
+        for (int g = gp.gate_start[c]; g < gp.gate_end[c]; ++g) {
+            const auto* gate = &circ.gates[4 * g];
+            if (gate[0] < gp.total_inputs) inputs.insert(gate[0]);
+            if (gate[3] != NOT_GATE && gate[1] < gp.total_inputs) inputs.insert(gate[1]);
+        }
+        for (int w : gp.output_wires[c])
+            if (w < gp.total_inputs) inputs.insert(w);
+        plan.garbled[c].assign(inputs.begin(), inputs.end());
+        for (int w : inputs) plan.selections[owners[w]].push_back({w, c});
+    }
+    return plan;
+}
+
+inline emp::block hashBoundaryLabel(emp::block label, int wire, int consumer) {
+    const uint64_t idx = (uint64_t(consumer) << 32) | uint32_t(wire);
+    emp::Hash hash;
+    hash.put(&idx, sizeof(idx));
+    hash.put(&label, sizeof(label));
+    char digest[emp::Hash::DIGEST_SIZE];
+    hash.digest(digest);
+    memcpy(&label, digest, sizeof(label));
+    return label;
+}
+
 inline PartitionInfo makePartitionInfo(const GlobalPartition& gp, emp::BristolFormat* circ, int c) {
     PartitionInfo pi;
     pi.num_clients = gp.num_clients;
@@ -580,8 +620,6 @@ inline PartitionInfo makePartitionInfo(const GlobalPartition& gp, emp::BristolFo
     pi.num_gates = circ->num_gate;
     pi.out_n = gp.out_n;
     pi.out_base = gp.out_base;
-    pi.inp_start = gp.inp_start[c];
-    pi.inp_end = gp.inp_end[c];
     pi.gate_start = gp.gate_start[c];
     pi.gate_end = gp.gate_end[c];
     pi.boundary_in = gp.boundary_in[c];
@@ -592,16 +630,17 @@ inline PartitionInfo makePartitionInfo(const GlobalPartition& gp, emp::BristolFo
     for (int g = 0; g < ng; g++)
         for (int j = 0; j < 4; j++)
             pi.gate_data[g*4+j] = circ->gates[4*(pi.gate_start + g) + j];
-    pi.wire_partition = gp.wire_partition;
     return pi;
 }
 
 // ── Low-level send/recv helpers ─────────────────────────────────────────────
 
-inline void sendInt(emp::NetIO* io, int v) {
+template<typename IO>
+inline void sendInt(IO* io, int v) {
     io->send_data(&v, sizeof(int));
 }
-inline int recvInt(emp::NetIO* io) {
+template<typename IO>
+inline int recvInt(IO* io) {
     int v; io->recv_data(&v, sizeof(int)); return v;
 }
 inline void sendUint32(emp::NetIO* io, uint32_t v) {
@@ -623,79 +662,34 @@ inline void sendBlock(emp::NetIO* io, emp::block b) {
 inline emp::block recvBlock(emp::NetIO* io) {
     emp::block b; io->recv_block(&b, 1); return b;
 }
-inline void sendIntVec(emp::NetIO* io, const std::vector<int>& v) {
+template<typename IO>
+inline void sendIntVec(IO* io, const std::vector<int>& v) {
     int n = (int)v.size();
     sendInt(io, n);
     if (n > 0) io->send_data(v.data(), n * sizeof(int));
 }
-inline std::vector<int> recvIntVec(emp::NetIO* io) {
+template<typename IO>
+inline size_t recvCount(IO* io) {
     int n = recvInt(io);
+    if (n < 0) throw std::runtime_error("Negative element count");
+    return (size_t)n;
+}
+template<typename IO>
+inline std::vector<int> recvIntVec(IO* io) {
+    size_t n = recvCount(io);
     std::vector<int> v(n);
     if (n > 0) io->recv_data(v.data(), n * sizeof(int));
     return v;
 }
 
-// ── EncodedData serialization (G1=32, G2=64, GT=384 bytes) ─────────────────
-
-inline void sendEncodedData(emp::NetIO* io, const EncodedData& ed) {
-    char buf[ENCODED_DATA_SIZE];
-    size_t off = 0;
-    off += ed.part1.serialize(buf + off, G1_SERIAL_SIZE);
-    off += ed.part2.serialize(buf + off, G2_SERIAL_SIZE);
-    off += ed.part3.serialize(buf + off, GT_SERIAL_SIZE);
-    assert(off == ENCODED_DATA_SIZE);
-    io->send_data(buf, ENCODED_DATA_SIZE);
-}
-
-inline EncodedData recvEncodedData(emp::NetIO* io) {
-    char buf[ENCODED_DATA_SIZE];
-    io->recv_data(buf, ENCODED_DATA_SIZE);
-    EncodedData ed;
-    size_t off = 0;
-    off += ed.part1.deserialize(buf + off, G1_SERIAL_SIZE);
-    off += ed.part2.deserialize(buf + off, G2_SERIAL_SIZE);
-    off += ed.part3.deserialize(buf + off, GT_SERIAL_SIZE);
-    return ed;
-}
-
-// ── SenderEncoding: enc1 + enc2 + c ─────────────────────────────────────────
-
-inline void sendSenderEncoding(emp::NetIO* io, const SenderEncoding& se) {
-    sendEncodedData(io, se.enc1);
-    sendEncodedData(io, se.enc2);
-    sendInt(io, se.c);
-}
-
-inline SenderEncoding recvSenderEncoding(emp::NetIO* io) {
-    SenderEncoding se;
-    se.enc1 = recvEncodedData(io);
-    se.enc2 = recvEncodedData(io);
-    se.c = recvInt(io);
-    return se;
-}
-
-// ── ReceiverEncoding: enc1 + enc2 ───────────────────────────────────────────
-
-inline void sendReceiverEncoding(emp::NetIO* io, const ReceiverEncoding& re) {
-    sendEncodedData(io, re.enc1);
-    sendEncodedData(io, re.enc2);
-}
-
-inline ReceiverEncoding recvReceiverEncoding(emp::NetIO* io) {
-    ReceiverEncoding re;
-    re.enc1 = recvEncodedData(io);
-    re.enc2 = recvEncodedData(io);
-    return re;
-}
-
-static constexpr size_t INPUT_SHARE_BYTES = sizeof(uint64_t) + 4 * ENCODED_DATA_SIZE + sizeof(uint32_t);
 static constexpr size_t BOUNDARY_SHARE_BYTES = sizeof(uint64_t) + 2 * ENCODED_DATA_SIZE + sizeof(uint32_t);
+static constexpr size_t INPUT_OT_SHARE_BYTES = sizeof(uint64_t) + 2 * ENCODED_DATA_SIZE;
 
-template<typename IO>
+template<bool HasMask = true, typename IO>
 inline void sendEncodingShares(IO* io, const EncodedData* values, size_t count, uint32_t mask, uint64_t tag, int shares, const PublicParams& pp) {
     if (shares < 1) throw std::invalid_argument("Share count must be positive");
     std::vector<EncodedData> remaining(values, values + count);
-    std::vector<char> buffer(sizeof(tag) + count * ENCODED_DATA_SIZE + sizeof(mask));
+    std::vector<char> buffer(sizeof(tag) + count * ENCODED_DATA_SIZE + (HasMask ? sizeof(mask) : 0));
     emp::PRG prg;
     for (int s = 0; s < shares; s++) {
         memcpy(buffer.data(), &tag, sizeof(tag));
@@ -717,19 +711,21 @@ inline void sendEncodingShares(IO* io, const EncodedData* values, size_t count, 
             offset += share.part2.serialize(buffer.data() + offset, G2_SERIAL_SIZE);
             offset += share.part3.serialize(buffer.data() + offset, GT_SERIAL_SIZE);
         }
-        uint32_t part = mask;
-        if (s + 1 < shares) { prg.random_data(&part, sizeof(part)); mask ^= part; }
-        if (offset != buffer.size() - sizeof(part)) throw std::runtime_error("Invalid share size");
-        memcpy(buffer.data() + offset, &part, sizeof(part));
+        if (offset != sizeof(tag) + count * ENCODED_DATA_SIZE) throw std::runtime_error("Invalid share size");
+        if constexpr (HasMask) {
+            uint32_t part = mask;
+            if (s + 1 < shares) { prg.random_data(&part, sizeof(part)); mask ^= part; }
+            memcpy(buffer.data() + offset, &part, sizeof(part));
+        }
         io->send_data(buffer.data(), buffer.size());
     }
 }
 
-template<typename IO>
+template<bool HasMask = true, typename IO>
 inline uint32_t recvEncodingShares(IO* io, EncodedData* sum, size_t count, uint64_t expected_tag, int shares) {
     if (shares < 1) throw std::invalid_argument("Share count must be positive");
     uint32_t mask = 0;
-    std::vector<char> buffer(sizeof(uint64_t) + count * ENCODED_DATA_SIZE + sizeof(mask));
+    std::vector<char> buffer(sizeof(uint64_t) + count * ENCODED_DATA_SIZE + (HasMask ? sizeof(mask) : 0));
     for (int s = 0; s < shares; s++) {
         io->recv_data(buffer.data(), buffer.size());
         uint64_t tag;
@@ -749,27 +745,13 @@ inline uint32_t recvEncodingShares(IO* io, EncodedData* sum, size_t count, uint6
             G2::add(value.part2, value.part2, share.part2);
             GT::mul(value.part3, value.part3, share.part3);
         }
-        uint32_t part;
-        memcpy(&part, buffer.data() + offset, sizeof(part));
-        mask ^= part;
+        if constexpr (HasMask) {
+            uint32_t part;
+            memcpy(&part, buffer.data() + offset, sizeof(part));
+            mask ^= part;
+        }
     }
     return mask;
-}
-
-template<typename IO>
-inline void sendInputEncodingShares(IO* io, const SenderEncoding& se, const ReceiverEncoding& re, uint64_t tag, int shares, const PublicParams& pp) {
-    EncodedData values[4] = {se.enc1, se.enc2, re.enc1, re.enc2};
-    sendEncodingShares(io, values, 4, se.c, tag, shares, pp);
-}
-
-template<typename IO>
-inline void recvInputEncodingShares(IO* io, SenderEncoding& se, ReceiverEncoding& re, uint64_t tag, int shares) {
-    EncodedData sum[4];
-    for (auto& value : sum) { value.part1.clear(); value.part2.clear(); value.part3.setOne(); }
-    uint32_t c = recvEncodingShares(io, sum, 4, tag, shares);
-    if (c > 1) throw std::runtime_error("Invalid reconstructed sender bit");
-    se = {sum[0], sum[1], (int)c};
-    re = {sum[2], sum[3]};
 }
 
 struct BoundaryEncodingSum {
@@ -779,6 +761,16 @@ struct BoundaryEncodingSum {
 };
 
 inline uint64_t boundaryShareTag(int consumer, int wire, int byte, int num_wires) { return ((uint64_t)consumer * num_wires + wire) * 16 + byte; }
+
+inline uint64_t inputOTTag(int consumer, int wire, int byte, int total_inputs) {
+    return (uint64_t(consumer) * total_inputs + wire) * 16 + byte;
+}
+
+inline void addOTEncoding(EncodedData& sum, const EncodedData& value) {
+    G1::add(sum.part1, sum.part1, value.part1);
+    G2::add(sum.part2, sum.part2, value.part2);
+    GT::mul(sum.part3, sum.part3, value.part3);
+}
 inline uint32_t packBoundaryMask(const std::vector<int>& bits) {
     uint32_t mask = 0;
     for (size_t i = 0; i < bits.size(); i++) mask |= (uint32_t)bits[i] << i;
@@ -799,7 +791,8 @@ inline void recvBoundaryEncodingShares(IO* io, BoundaryEncodingSum& sum, uint64_
 
 // ── PartitionInfo send/recv ─────────────────────────────────────────────────
 
-inline void sendPartitionInfo(emp::NetIO* io, const PartitionInfo& pi) {
+template<typename IO>
+inline void sendPartitionInfo(IO* io, const PartitionInfo& pi) {
     sendInt(io, pi.num_clients);
     sendInt(io, pi.shares);
     sendInt(io, pi.client_id);
@@ -808,8 +801,6 @@ inline void sendPartitionInfo(emp::NetIO* io, const PartitionInfo& pi) {
     sendInt(io, pi.num_gates);
     sendInt(io, pi.out_n);
     sendInt(io, pi.out_base);
-    sendInt(io, pi.inp_start);
-    sendInt(io, pi.inp_end);
     sendInt(io, pi.gate_start);
     sendInt(io, pi.gate_end);
 
@@ -827,11 +818,17 @@ inline void sendPartitionInfo(emp::NetIO* io, const PartitionInfo& pi) {
     sendIntVec(io, pi.output_wires);
     // gate_data
     sendIntVec(io, pi.gate_data);
-    // wire_partition
-    sendIntVec(io, pi.wire_partition);
+    sendIntVec(io, pi.owned_inputs);
+    sendIntVec(io, pi.garbled_inputs);
+    sendInt(io, (int)pi.input_selections.size());
+    for (auto [wire, consumer] : pi.input_selections) {
+        sendInt(io, wire);
+        sendInt(io, consumer);
+    }
 }
 
-inline PartitionInfo recvPartitionInfo(emp::NetIO* io) {
+template<typename IO>
+inline PartitionInfo recvPartitionInfo(IO* io) {
     PartitionInfo pi;
     pi.num_clients = recvInt(io);
     pi.shares = recvInt(io);
@@ -842,27 +839,94 @@ inline PartitionInfo recvPartitionInfo(emp::NetIO* io) {
     pi.num_gates = recvInt(io);
     pi.out_n = recvInt(io);
     pi.out_base = recvInt(io);
-    pi.inp_start = recvInt(io);
-    pi.inp_end = recvInt(io);
     pi.gate_start = recvInt(io);
     pi.gate_end = recvInt(io);
 
-    int nb_in = recvInt(io);
-    pi.boundary_in.resize(nb_in);
-    for (int i = 0; i < nb_in; i++) {
-        pi.boundary_in[i].first = recvInt(io);
-        pi.boundary_in[i].second = recvInt(io);
+    pi.boundary_in.resize(recvCount(io));
+    for (auto& [wire, producer] : pi.boundary_in) {
+        wire = recvInt(io);
+        producer = recvInt(io);
     }
-    int nb_out = recvInt(io);
-    pi.boundary_out.resize(nb_out);
-    for (int i = 0; i < nb_out; i++) {
-        pi.boundary_out[i].first = recvInt(io);
-        pi.boundary_out[i].second = recvInt(io);
+    pi.boundary_out.resize(recvCount(io));
+    for (auto& [wire, consumer] : pi.boundary_out) {
+        wire = recvInt(io);
+        consumer = recvInt(io);
     }
     pi.output_wires = recvIntVec(io);
     pi.gate_data = recvIntVec(io);
-    pi.wire_partition = recvIntVec(io);
+    pi.owned_inputs = recvIntVec(io);
+    pi.garbled_inputs = recvIntVec(io);
+    pi.input_selections.resize(recvCount(io));
+    for (auto& [wire, consumer] : pi.input_selections) {
+        wire = recvInt(io);
+        consumer = recvInt(io);
+    }
     return pi;
+}
+
+class SetupFile {
+public:
+    SetupFile(const std::filesystem::path& path, std::ios::openmode mode)
+        : stream_(path, mode | std::ios::binary) {
+        if (!stream_) throw std::runtime_error("Cannot open " + path.string());
+        stream_.exceptions(std::ios::badbit | std::ios::failbit);
+    }
+    void send_data(const void* data, size_t length) {
+        stream_.write(static_cast<const char*>(data), length);
+    }
+    void recv_data(void* data, size_t length) {
+        stream_.read(static_cast<char*>(data), length);
+    }
+    void close() { stream_.close(); }
+
+private:
+    std::fstream stream_;
+};
+
+inline std::filesystem::path partitionFile(const std::filesystem::path& public_setup, int client) {
+    return public_setup / ("client-" + std::to_string(client) + ".bin");
+}
+
+inline PartitionInfo readPartition(const std::filesystem::path& public_setup, int client) {
+    SetupFile file(partitionFile(public_setup, client), std::ios::in);
+    auto pi = recvPartitionInfo(&file);
+    if (pi.client_id != client || pi.shares < 2 || pi.num_clients <= client)
+        throw std::runtime_error("Invalid client partition");
+    return pi;
+}
+
+inline RunResult readExperiment(const std::filesystem::path& public_setup) {
+    RunResult result{};
+    std::ifstream file(public_setup / "experiment.txt");
+    if (!(file >> result.n_clients >> result.circuit_name >> result.bit_width
+              >> result.partition_mode >> result.total_boundary_pins) ||
+        result.n_clients < 1 || result.total_boundary_pins < 0)
+        throw std::runtime_error("Invalid public experiment metadata");
+    result.experiment = "net_" + result.circuit_name + "_N" + std::to_string(result.n_clients) +
+                        "_" + result.partition_mode;
+    result.balanced = result.partition_mode != "unbal";
+    return result;
+}
+
+inline uint64_t monotonicNanos() {
+    timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) != 0)
+        throw std::runtime_error("Cannot read monotonic clock");
+    return uint64_t(time.tv_sec) * 1000000000 + time.tv_nsec;
+}
+
+inline uint64_t waitForBenchmarkStart(const std::string& role) {
+    const char* sync_dir = std::getenv("ARE_BENCHMARK_SYNC");
+    if (!sync_dir) return 0;
+    const std::filesystem::path dir(sync_dir);
+    std::ofstream ready(dir / (role + ".ready"));
+    ready.close();
+    if (!ready) throw std::runtime_error("Cannot mark " + role + " ready");
+    const auto gate = dir / "start";
+    while (!std::filesystem::exists(gate)) usleep(1000);
+    uint64_t start;
+    if (!(std::ifstream(gate) >> start)) throw std::runtime_error("Invalid benchmark start time");
+    return start;
 }
 
 // ── Boundary hash info (producer -> evaluator -> consumer) ──────────────────
@@ -911,54 +975,4 @@ inline BoundaryResultMsg recvBoundaryResult(emp::NetIO* io) {
     br.xor_diff_1 = recvBlock(io);
     br.perm_bit = recvBool(io);
     return br;
-}
-
-// ── ClientMetrics send/recv ─────────────────────────────────────────────────
-
-inline void sendClientMetrics(emp::NetIO* io, const ClientMetrics& cm) {
-    sendInt(io, cm.share_count);
-    sendInt(io, cm.client_id);
-    sendInt(io, cm.num_gates);
-    sendInt(io, cm.num_and_gates);
-    sendInt(io, cm.num_input_wires);
-    sendInt(io, cm.num_boundary_in);
-    sendInt(io, cm.num_boundary_out);
-    double times[4] = {cm.garble_time_us, cm.ot_are_time_us, cm.boundary_time_us, cm.share_time_us};
-    io->send_data(times, sizeof(times));
-    size_t bytes[5] = {cm.garbled_table_bytes, cm.ot_are_bytes, cm.boundary_are_bytes, cm.share_bytes, cm.share_messages};
-    io->send_data(bytes, sizeof(bytes));
-    size_t wire[4] = {cm.wire_garble_bytes, cm.wire_ot_are_bytes,
-                      cm.wire_boundary_bytes, cm.wire_total_bytes};
-    io->send_data(wire, sizeof(wire));
-}
-
-inline ClientMetrics recvClientMetrics(emp::NetIO* io) {
-    ClientMetrics cm;
-    cm.share_count = recvInt(io);
-    cm.client_id = recvInt(io);
-    cm.num_gates = recvInt(io);
-    cm.num_and_gates = recvInt(io);
-    cm.num_input_wires = recvInt(io);
-    cm.num_boundary_in = recvInt(io);
-    cm.num_boundary_out = recvInt(io);
-    double times[4];
-    io->recv_data(times, sizeof(times));
-    cm.garble_time_us = times[0];
-    cm.ot_are_time_us = times[1];
-    cm.boundary_time_us = times[2];
-    cm.share_time_us = times[3];
-    size_t bytes[5];
-    io->recv_data(bytes, sizeof(bytes));
-    cm.garbled_table_bytes = bytes[0];
-    cm.ot_are_bytes = bytes[1];
-    cm.boundary_are_bytes = bytes[2];
-    cm.share_bytes = bytes[3];
-    cm.share_messages = bytes[4];
-    size_t wire[4];
-    io->recv_data(wire, sizeof(wire));
-    cm.wire_garble_bytes   = wire[0];
-    cm.wire_ot_are_bytes   = wire[1];
-    cm.wire_boundary_bytes = wire[2];
-    cm.wire_total_bytes    = wire[3];
-    return cm;
 }

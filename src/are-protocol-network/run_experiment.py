@@ -1,0 +1,151 @@
+"""Launch a single Balanced ARE benchmark after public setup."""
+import argparse
+import csv
+import os
+from pathlib import Path
+import subprocess
+import time
+
+
+def wait_until(condition, children, deadline):
+    while True:
+        for role, child in children.items():
+            status = child.poll()
+            if status:
+                raise RuntimeError(f"{role} exited with status {status}")
+        if condition():
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for the protocol processes")
+        time.sleep(0.01)
+
+
+def read_metrics(out, role, prefix):
+    lines = [line for line in (out / f"{role}.log").read_text().splitlines()
+             if line.startswith(prefix + " ")]
+    if len(lines) != 1:
+        raise RuntimeError(f"Expected exactly one {prefix} line from {role}")
+    print(lines[0], flush=True)
+    return dict(field.split("=", 1) for field in lines[0].split()[1:])
+
+
+def collect_results(out, sync, client_roles, csv_path, metadata):
+    n, circuit, width, partition, _ = metadata
+    online = read_metrics(out, "analyzer", "ARE_ONLINE")
+    evaluator = read_metrics(out, "analyzer", "P3_ANALYZER")
+    relay = read_metrics(out, "relay", "P3_RELAY")
+    clients = [read_metrics(out, role, "P3_CLIENT") for role in client_roles]
+    direct = sum(int(c["direct_bytes"]) for c in clients)
+    ingress = int(relay["ingress_wire_bytes"])
+    egress = int(relay["egress_wire_bytes"])
+    row = {
+        "circuit": circuit, "clients": n, "bit_width": width, "partition": partition,
+        "online_wall_seconds": online["wall_seconds"],
+        "relay_ingress_s": relay["ingress_s"], "relay_permute_s": relay["permute_s"],
+        "evaluator_decrypt_s": evaluator["decrypt_s"],
+        "evaluator_aggregate_s": evaluator["aggregate_s"],
+        "evaluator_decode_s": evaluator["decode_s"], "evaluator_evaluate_s": evaluator["evaluate_s"],
+        "client_to_relay_bytes": ingress, "relay_to_evaluator_bytes": egress,
+        "client_to_evaluator_bytes": direct, "total_communication_bytes": ingress + egress + direct,
+    }
+    with (out / "online.csv").open("x", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=row, lineterminator="\n")
+        writer.writeheader()
+        writer.writerow(row)
+    with csv_path.open("x") as file:
+        for i, role in enumerate(client_roles):
+            header, values = (sync / f"{role}.csv").read_text().splitlines()
+            if i == 0:
+                file.write(header + "\n")
+            file.write(values + "\n")
+    for line in (out / "analyzer.log").read_text().splitlines():
+        if line.startswith("[Evaluator] Output bits:"):
+            print(line, flush=True)
+
+
+def run(args):
+    out = args.out.resolve()
+    out.mkdir(mode=0o700, parents=True)
+    csv_path = args.csv or out / "clients.csv"
+    if csv_path.exists():
+        raise FileExistsError(csv_path)
+    setup = args.setup_dir.resolve() if args.setup_dir else out / "setup"
+    if not args.setup_dir:
+        command = [args.bin_dir / "setup", "--out", setup, *args.setup_options]
+        if not args.inputs_dir:
+            command.append("--benchmark-fixture")
+        with (out / "setup.log").open("x") as log:
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+        setup_metrics = read_metrics(out, "setup", "ARE_SETUP")
+        with (out / "setup.csv").open("x", newline="") as file:
+            writer = csv.writer(file, lineterminator="\n")
+            writer.writerow(["setup_wall_seconds"])
+            writer.writerow([setup_metrics["wall_seconds"]])
+    public = setup / "public"
+    metadata = (public / "experiment.txt").read_text().split()
+    n = int(metadata[0])
+    if not 1 <= args.port <= 65535 or not 1 <= n <= (65535 - args.port) // 2:
+        raise ValueError("Client and relay ports exceed the TCP port range")
+    inputs = args.inputs_dir.resolve() if args.inputs_dir else setup / "fixtures"
+    sync = out / "sync"
+    sync.mkdir()
+    port = str(args.port)
+    roles = {"relay": [args.bin_dir / "relay", str(n), port],
+             "analyzer": [args.bin_dir / "evaluator", "--setup", setup, "--port", port, "-q"]}
+    client_roles = [f"client-{c}" for c in range(n)]
+    for c, role in enumerate(client_roles):
+        bits = inputs / f"{role}.txt"
+        if not bits.is_file():
+            raise ValueError(f"Missing {bits}")
+        roles[role] = [args.bin_dir / "client", "--setup", public, "--port", port,
+                       "--id", str(c), "--input-file", bits, "-q"]
+    env = dict(os.environ, ARE_BENCHMARK_SYNC=str(sync))
+    children = {}
+    try:
+        for role, command in roles.items():
+            with (out / f"{role}.log").open("x") as log:
+                children[role] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + args.timeout
+        ready = [sync / f"{role}.ready" for role in ["evaluator", *client_roles]]
+        wait_until(lambda: all(path.is_file() for path in ready), children, deadline)
+        start_file = sync / "start.tmp"
+        with start_file.open("x") as file:
+            file.write(str(time.clock_gettime_ns(time.CLOCK_MONOTONIC)) + "\n")
+        start_file.rename(sync / "start")
+        wait_until(lambda: all(child.poll() is not None for child in children.values()), children, deadline)
+        for role, child in children.items():
+            if child.returncode:
+                raise RuntimeError(f"{role} exited with status {child.returncode}")
+    finally:
+        for child in children.values():
+            if child.poll() is None:
+                child.kill()
+        for child in children.values():
+            child.wait()
+    collect_results(out, sync, client_roles, csv_path, metadata)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="fresh directory for this run")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parent / "bin")
+    parser.add_argument("--setup-dir", type=Path, help="reuse files produced by bin/setup")
+    parser.add_argument("--inputs-dir", type=Path, help="one client-N.txt file per client")
+    parser.add_argument("--csv", type=Path, help="per-client CSV destination")
+    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("setup_options", nargs=argparse.REMAINDER, help="options for bin/setup after --")
+    args = parser.parse_args()
+    if args.setup_options[:1] == ["--"]:
+        args.setup_options.pop(0)
+    if args.setup_dir and args.setup_options:
+        parser.error("Use either --setup-dir or setup options after --")
+    args.bin_dir = args.bin_dir.resolve()
+    try:
+        run(args)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}. Run directory: {args.out}\n")
+
+
+if __name__ == "__main__":
+    main()

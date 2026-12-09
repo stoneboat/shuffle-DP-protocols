@@ -5,16 +5,17 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import time
+import sys
 
 
-BIN = Path(__file__).resolve().parents[1] / "bin" / "integration"
+NETWORK = Path(__file__).resolve().parents[2] / "are-protocol-network"
+BIN = NETWORK / "bin"
 K = 2
 NB = 2
 SHARES = 2
 
 
-def input_fixture(n, partition):
+def input_fixture(n):
     values = [(i + 1) % (1 << K) for i in range(n)]
     noise = 1 if n == 4 else -1
     limit = n * ((1 << K) - 1)
@@ -23,15 +24,11 @@ def input_fixture(n, partition):
     def lsb(value, width):
         return "".join(str((value >> bit) & 1) for bit in range(width))
 
-    bits = "".join(lsb(v, K) for v in values) + lsb(noise, noise_bits) + "1"
-    if partition == "unbal":
-        assignments = [bits] + [""] * (n - 1)
-    else:
-        base, extra = divmod(len(bits), n)
-        ends = [i * base + min(i, extra) for i in range(n + 1)]
-        assignments = [bits[a:b] for a, b in zip(ends, ends[1:])]
+    assignments = [lsb(value, K) for value in values]
+    assignments[0] += lsb(noise, noise_bits) + "1"
+    owners = [client for client in range(n) for _ in range(K)] + [0] * (noise_bits + 1)
     expected = min(limit, max(0, sum(values) + noise))
-    return assignments, expected, noise, len(bits), limit.bit_length()
+    return assignments, owners, expected, noise, limit.bit_length()
 
 
 def metrics(log, prefix):
@@ -42,79 +39,66 @@ def metrics(log, prefix):
 
 
 def run_case(n, partition, port, case_dir, table_dir, omp):
-    assignments, expected, noise, wires, output_width = input_fixture(n, partition)
+    assignments, owners, expected, noise, output_width = input_fixture(n)
     case_dir.mkdir()
+    owner_file = case_dir / "input-owners.txt"
+    owner_file.write_text(" ".join(map(str, owners)) + "\n")
     lookup = case_dir / "bin"
     lookup.mkdir()
     for name in ("lookup_12.mmap.bin", "lookup_20.mmap.bin"):
         (lookup / name).symlink_to(table_dir / name)
-    common = ["--clients", str(n), "--port", str(port), "--partition", partition,
-              "--circuit", "gausssum", "--K", str(K), "--NB", str(NB), "--shares", str(SHARES)]
-    roles = [("relay", [BIN / "relay", str(n), str(port)]),
-             ("analyzer", [BIN / "evaluator", *common])]
+    inputs = case_dir / "inputs"
+    inputs.mkdir()
     for i, bits in enumerate(assignments):
-        roles.append((f"client-{i}", [BIN / "client", "--host", "127.0.0.1", "--port",
-                                      str(port), "--id", str(i), "--input", bits]))
+        (inputs / f"client-{i}.txt").write_text(bits + "\n")
+    run_dir = case_dir / "run"
+    command = [sys.executable, NETWORK / "run_experiment.py",
+               "--out", run_dir, "--port", str(port), "--bin-dir", BIN, "--inputs-dir", inputs,
+               "--timeout", "240", "--", "--clients", str(n), "--partition", partition,
+               "--circuit", "gausssum", "--K", str(K), "--NB", str(NB), "--shares", str(SHARES),
+               "--input-owners", owner_file]
     env = dict(os.environ, OMP_NUM_THREADS=str(omp))
-    children = {}
-    start = time.monotonic()
-    try:
-        for role, command in roles:
-            with (case_dir / f"{role}.log").open("x") as log:
-                children[role] = subprocess.Popen(command, cwd=case_dir, env=env,
-                                                  stdout=log, stderr=subprocess.STDOUT)
-        while any(p.poll() is None for p in children.values()):
-            for role, child in children.items():
-                if child.returncode:
-                    raise RuntimeError(f"{role} failed; see {case_dir}/{role}.log")
-            if time.monotonic() - start > 240:
-                raise TimeoutError(f"Protocol timed out; see {case_dir}")
-            time.sleep(0.05)
-        for role, child in children.items():
-            if child.returncode:
-                raise RuntimeError(f"{role} failed; see {case_dir}/{role}.log")
-    finally:
-        for child in children.values():
-            if child.poll() is None:
-                child.kill()
-        for child in children.values():
-            child.wait()
-    elapsed = time.monotonic() - start
-    alog = (case_dir / "analyzer.log").read_text()
+    with (case_dir / "run.log").open("x") as log:
+        subprocess.run(command, cwd=case_dir, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    alog = (run_dir / "analyzer.log").read_text()
     output, = re.findall(r"^\[Evaluator\] Output bits: ([01]+)$", alog, re.MULTILINE)
     decoded = int(output[::-1], 2)
     if decoded != expected or len(output) != output_width:
         raise ValueError(f"{partition} N={n}: expected {expected}, got bits {output}")
     a = metrics(alog, "P3_ANALYZER")
-    r = metrics((case_dir / "relay.log").read_text(), "P3_RELAY")
-    clients = [metrics((case_dir / f"client-{i}.log").read_text(), "P3_CLIENT") for i in range(n)]
+    r = metrics((run_dir / "relay.log").read_text(), "P3_RELAY")
+    clients = [metrics((run_dir / f"client-{i}.log").read_text(), "P3_CLIENT") for i in range(n)]
     nr = sum(int(c["records"]) for c in clients)
     payload = sum(int(c["payload_bytes"]) for c in clients)
-    inputs = wires * 16 * SHARES
-    boundaries = nr - inputs
+    inputs = int(a["input_records"])
+    boundaries = int(a["boundary_records"])
+    if partition == "unbal":
+        expected_inputs = sum(1 if owner == 0 else 2 for owner in owners) * 16 * SHARES
+        if inputs != expected_inputs or boundaries != 0:
+            raise ValueError(f"Wrong input or boundary count for one garbler; see {case_dir}")
     ingress = sum(int(c["relay_wire_bytes"]) for c in clients)
     egress = int(r["egress_wire_bytes"])
-    if (inputs != int(a["input_records"]) or boundaries != int(a["boundary_records"]) or
+    if (inputs + boundaries != nr or inputs % (16 * SHARES) or
             ingress != int(r["ingress_wire_bytes"]) or ingress != payload + 4 * (nr + n) or
             egress != payload + 4 * (nr + 1) or
             int(r["records"]) != nr or int(a["records"]) != nr or
             int(r["payload_bytes"]) != payload or int(a["payload_bytes"]) != payload or
             boundaries < 0 or boundaries % (32 * SHARES) or
             (partition == "topo_bal" and boundaries == 0) or
-            payload != inputs * 1980 + boundaries * 1020):
+            payload != inputs * 1016 + boundaries * 1020):
         raise ValueError(f"Share counts or byte totals disagree; see {case_dir}")
     return dict(clients=n, partition=partition, k=K, requested_noise_bits=NB,
-                effective_noise_bits=wires-n*K-1, fixed_noise=noise, shares=SHARES,
+                effective_noise_bits=len(owners)-n*K-1, fixed_noise=noise, shares=SHARES,
                 omp_threads_per_client=omp, expected=expected, decoded=decoded,
                 decoded_lsb_first=output, input_records=inputs, boundary_records=boundaries,
                 client_are_sum_s=sum(float(c["are_s"]) for c in clients),
                 client_encrypt_sum_s=sum(float(c["encrypt_s"]) for c in clients),
                 relay_ingress_s=r["ingress_s"], relay_permute_s=r["permute_s"],
                 analyzer_decrypt_s=a["decrypt_s"], analyzer_aggregate_s=a["aggregate_s"],
-                are_decode_s=a["decode_s"], launcher_wall_s=round(elapsed, 6),
+                are_decode_s=a["decode_s"], evaluate_s=a["evaluate_s"],
+                online_wall_s=metrics(alog, "ARE_ONLINE")["wall_seconds"],
                 client_relay_payload_bytes=payload, relay_analyzer_payload_bytes=int(a["payload_bytes"]),
                 client_relay_framed_bytes=ingress, relay_analyzer_framed_bytes=egress,
-                evaluator_client_direct_bytes=int(a["direct_bytes"]),
                 client_evaluator_direct_bytes=sum(int(c["direct_bytes"]) for c in clients))
 
 
@@ -131,7 +115,7 @@ def main():
     for name in ("lookup_12.mmap.bin", "lookup_20.mmap.bin"):
         if not (table_dir / name).is_file():
             parser.error(f"Missing {table_dir/name}")
-    for role in ("relay", "client", "evaluator"):
+    for role in ("setup", "relay", "client", "evaluator"):
         if not os.access(BIN / role, os.X_OK):
             parser.error(f"Build {BIN/role} first")
     out = args.out.resolve()

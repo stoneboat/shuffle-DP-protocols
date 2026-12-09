@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 
@@ -32,11 +33,15 @@ void relay(int clients, int base_port) {
     std::uint64_t ingress_wire_bytes = 0;
     Clock::duration enqueue_time{};
 
-    for (int c = 0; c < clients; ++c) {
-        emp::NetIO input(nullptr, base_port + clients + c, true);
+    std::vector<std::unique_ptr<emp::NetIO>> inputs;
+    inputs.reserve(clients);
+    for (int c = 0; c < clients; ++c)
+        inputs.push_back(std::make_unique<emp::NetIO>(nullptr, base_port + clients + c, true));
+    emp::NetIO output(nullptr, base_port + 2 * clients, true);
+    for (const auto& input : inputs) {
         for (;;) {
             std::uint32_t length;
-            input.recv_data(&length, sizeof(length));
+            input->recv_data(&length, sizeof(length));
             ingress_wire_bytes += sizeof(length);
             if (length == 0) break;
             // Bound the allocation without inspecting the application record format.
@@ -44,7 +49,7 @@ void relay(int clients, int base_port) {
                 throw std::runtime_error("relay frame exceeds 1 MiB limit");
             }
             secure_shuffler::Bytes box(length);
-            input.recv_data(box.data(), box.size());
+            input->recv_data(box.data(), box.size());
             ingress_wire_bytes += length;
             payload_bytes += length;
             const auto start = Clock::now();
@@ -58,7 +63,6 @@ void relay(int clients, int base_port) {
     const auto permute_time = Clock::now() - before_permute;
 
     // A single outgoing stream carries only shuffled boxes and record lengths.
-    emp::NetIO output(nullptr, base_port + 2 * clients, true);
     for (const auto& record : batch) {
         const auto length = static_cast<std::uint32_t>(record.size());
         output.send_data(&length, sizeof(length));

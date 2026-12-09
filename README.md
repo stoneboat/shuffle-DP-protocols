@@ -1,6 +1,6 @@
 # Balanced ARE Protocol
 
-This repository implements the Balanced ARE garbled-circuit protocol in C++. The standalone implementation runs the protocol in one process. The network implementation runs one TCP client per data holder and an evaluator that builds and partitions the circuit, coordinates the clients, and records timing and communication costs.
+This repository implements the Balanced ARE garbled-circuit protocol in C++. The standalone implementation runs the protocol in one process. The network implementation runs one TCP client per data holder, a shuffler that mixes encrypted shares, and an evaluator that decodes the result and records timing and communication costs.
 
 ## Repository layout
 
@@ -14,7 +14,7 @@ This repository implements the Balanced ARE garbled-circuit protocol in C++. The
 
 ## Build on Linux x86-64
 
-Use a C++17 compiler with OpenMP, GNU Make, CMake, OpenSSL development headers and libraries, and a CPU with AES, PCLMUL and SSSE3 support. The commands below use GCC 12.3, Herumi mcl v3.08 and EMP-tool 0.3.0. Start at the repository root. On a machine with existing installations, set `MCL_DIR` and `EMP_DIR` to their absolute install prefixes and skip the dependency builds.
+Use a C++17 compiler with OpenMP, GNU Make, CMake, OpenSSL development headers and libraries, libsodium development files and pkg-config, and a CPU with AES, PCLMUL and SSSE3 support. The commands below use GCC 12.3, Herumi mcl v3.08 and EMP-tool 0.3.0. Start at the repository root. On a machine with existing installations, set `MCL_DIR` and `EMP_DIR` to their absolute install prefixes and skip the dependency builds.
 
 ```bash
 mkdir -p src/utils
@@ -49,11 +49,11 @@ src/are-protocol/bin/string_ot_are
 src/are-protocol/bin/permxor_are
 ```
 
-The network Makefile also declares `make test` for input shares, selection and circuit statistics. The merged branch lacks `test_input_shares.cpp`, `test_selection.cpp` and `test_circuit_stats.cpp`, so that target cannot run from this checkout. The evaluator can exercise circuit generation and statistics directly, including a per-gate dump. From `src/are-protocol-network/`:
+The network Makefile also declares `make test` for input shares, selection and circuit statistics. The merged branch lacks `test_input_shares.cpp`, `test_selection.cpp` and `test_circuit_stats.cpp`, so that target cannot run from this checkout. The setup program can exercise circuit generation and statistics directly, including a per-gate dump. From `src/are-protocol-network/`:
 
 ```bash
 out=$(mktemp -d)
-./bin/evaluator --circuit-stats --circuit lcb --clients 2 --K 2 --D 2 --NB 2 \
+./bin/setup --circuit-stats --circuit lcb --clients 2 --K 2 --D 2 --NB 2 \
   --csv "$out/stats.csv" --dump-gates "$out/gates.csv"
 ```
 
@@ -65,15 +65,20 @@ Run the network commands from `src/are-protocol-network/`. For repeated benchmar
 
 ```bash
 out=$(mktemp -d)
-OMP_NUM_THREADS=1 ./bin/evaluator --benchmark --circuit seqsum --partition unbal \
-  --n-min 2 --n-max 2 --K 2 --port 20500 --csv "$out/network.csv"
+printf '0 0 1 1\n' > "$out/owners.txt"
+OMP_NUM_THREADS=1 python3 run_experiment.py --out benchmark/example --port 12345 -- \
+    --circuit seqsum --partition topo_bal --clients 2 --K 2 --input-owners "$out/owners.txt"
 ```
 
-A completed two-client smoke run writes two data rows to the CSV. The network evaluator sets `correct=1` on completion. To check decoded values independently, run `seqsum` with two clients, `--K 2` and `--partition topo_bal`, and supply `--input 10` to client 0 and `--input 01` to client 1. In least-significant-bit-first order the expected evaluator output is `110` (1 + 2 = 3). To run a single configuration directly, use `./bin/evaluator --spawn-clients --clients N --circuit CIRCUIT --partition MODE`. Use `--port` to select a free base port and `--shares` to set the number of shares per encoding (default `2`).
+The local launcher starts the relay and clients with synthetic inputs. Supply `--input-owners` with one client ID per input wire, in circuit order. For a known-answer run with separate processes, use the [Gaussian-sum runner](src/secure-shuffler/README.md#reproduce-the-p3-loopback-integration). Use `--port` to reserve a free range of `2N + 1` ports and `--shares` to set the number of shares per encoding (default `2`). For a benchmark sweep, give `--input-owners` a directory with files named `CIRCUIT-N.txt`. The sweep reads that directory from `INPUT_OWNERS`. The Slurm job takes it as an argument.
 
-- `bash run_benchmarks.sh CIRCUIT MODE N_MIN N_MAX BASE_PORT` sweeps powers of two and writes `benchmark/csv/audit_<circuit>_<mode>.csv`. Repeating a pair reuses that filename. Pass a fresh `--csv` path to the evaluator to keep runs separate.
-- `exp.slurm` runs a 16-task array across `gausssum`, `select`, `distinct` and `lcb` and four partition modes. Check the site-specific account and partition, then run `mkdir -p logs` and `sbatch exp.slurm` from the network directory. Results go under `benchmark/csv_shares_${SHARES}/`, with `SHARES` defaulting to `2`.
-- The evaluator also supports `seqsum`, `treesum`, `treemech`, `bitonic` and `distincthist`. Partition choices are `topo_bal`, `unbal`, `nonxor_bal`, `min_cut` and `min_max_in`. Use `--K`, `--D`, `--T` and `--NB` to set the circuit parameters.
+- `bash run_benchmarks.sh CIRCUIT MODE N_MIN N_MAX BASE_PORT` sweeps powers of two and writes `benchmark/csv/audit_<circuit>_<mode>.csv`. Repeating a pair reuses that filename. Each sweep also saves the online summary in its run directory.
+- On Phoenix, each `sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT` submits one circuit and client count. Run `mkdir -p logs` before submitting. Generate the public owner files with `python3 generate_input_owners.py --out owners --clients 8 16 --noise-owner ID`, using an explicit client ID for synthetic noise input. Use matching `K`, `D` and `NB` settings in generation and submission. Each job writes a separate directory under `benchmark/phoenix/` with the Slurm job ID in its name.
+- Setup also supports `seqsum`, `treesum`, `treemech`, `bitonic` and `distincthist`. Partition choices are `topo_bal`, `unbal`, `nonxor_bal`, `min_cut` and `min_max_in`. Use `--K`, `--D`, `--T` and `--NB` to set the circuit parameters.
+
+`setup.csv` measures circuit generation, ownership and partition preparation, evaluator key generation, and setup file writes for a fresh configuration. Run-time role startup, lookup table generation, and synthetic input generation are outside that measurement. Distribute only `setup/public/` to clients and keep `setup/private/` with the evaluator. The relay needs only the client count and socket configuration.
+
+`online.csv` measures from client encoding through decoding the final output. It contains evaluator and relay computation times and application bytes over each of the three paths. `clients.csv` gives the per-client computation and bytes. Each path's byte count includes application framing.
 
 For standalone measurements, the positional arguments are the output CSV and experiment-set number. For example, from `src/are-protocol/`, `./bin/benchmark "$(mktemp -d)/and-chain.csv" 1` runs the balanced and unbalanced AND-chain cases. The standalone process also looks for lookup tables in its working directory's `bin/`. To precompute them there, run `../are-protocol-network/bin/gen_tables .` from the standalone directory.
 

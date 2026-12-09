@@ -1,8 +1,8 @@
-Run from `src/are-protocol-network` after building `bin/evaluator`:
+Run from `src/are-protocol-network` after building `bin/setup`:
 
 ```bash
 mkdir -p benchmark/circuit_stats
-./bin/evaluator --circuit-stats --circuit lcb --clients 8 --K 8 --D 2 --NB 8 --csv benchmark/circuit_stats/lcb_N8.csv --dump-gates benchmark/circuit_stats/lcb_N8_gates.csv
+./bin/setup --circuit-stats --circuit lcb --clients 8 --K 8 --D 2 --NB 8 --csv benchmark/circuit_stats/lcb_N8.csv --dump-gates benchmark/circuit_stats/lcb_N8_gates.csv
 ```
 
 This builds the circuit and exits before protocol setup, sockets, clients or lookup-table loading. Use the same source version and circuit parameters as the benchmark. `--T` defaults to the number of clients; Gaussian sum may widen the requested `--NB`.
@@ -12,7 +12,7 @@ For a sweep, omit the large gate dumps:
 ```bash
 for circuit in gausssum select distinct lcb; do
     for n in 8 16 32 64 128 256 512 1024; do
-        ./bin/evaluator --circuit-stats --circuit "$circuit" --clients "$n" --K 8 --D 2 --NB 8 --csv "benchmark/circuit_stats/${circuit}_N${n}.csv"
+        ./bin/setup --circuit-stats --circuit "$circuit" --clients "$n" --K 8 --D 2 --NB 8 --csv "benchmark/circuit_stats/${circuit}_N${n}.csv"
     done
 done
 ```

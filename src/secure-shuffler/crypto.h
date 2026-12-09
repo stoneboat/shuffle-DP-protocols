@@ -10,6 +10,7 @@ namespace secure_shuffler {
 
 using Bytes = std::vector<unsigned char>;
 using PublicKey = std::array<unsigned char, crypto_box_PUBLICKEYBYTES>;
+using SecretKey = std::array<unsigned char, crypto_box_SECRETKEYBYTES>;
 
 namespace detail {
 inline void initialize_sodium() {
@@ -51,6 +52,11 @@ public:
         }
     }
 
+    Analyzer(const PublicKey& public_key, const SecretKey& secret_key)
+        : public_key_(public_key), secret_key_(secret_key) {
+        detail::initialize_sodium();
+    }
+
     Analyzer(const Analyzer&) = delete;
     Analyzer& operator=(const Analyzer&) = delete;
     ~Analyzer() { sodium_memzero(secret_key_.data(), secret_key_.size()); }
@@ -71,7 +77,7 @@ public:
 
 private:
     PublicKey public_key_{};
-    std::array<unsigned char, crypto_box_SECRETKEYBYTES> secret_key_{};
+    SecretKey secret_key_{};
 };
 
 } // namespace secure_shuffler

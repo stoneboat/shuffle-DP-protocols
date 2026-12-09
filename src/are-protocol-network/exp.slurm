@@ -1,60 +1,55 @@
 #!/bin/bash
-#SBATCH --account=gts-vzikas3
-#SBATCH --job-name=ARE-Shares
-#SBATCH --partition=cpu-amd
+#SBATCH --partition=cpu-large
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=24
-#SBATCH --mem=600G
-#SBATCH --time=24:00:00
-#SBATCH --output=logs/are_shares_%A_%a.out
-#SBATCH --error=logs/are_shares_%A_%a.err
-#SBATCH --array=0-15
+#SBATCH --mem=64G
+#SBATCH --time=02:00:00
+#SBATCH --output=logs/%x-%j.out
+#SBATCH --error=logs/%x-%j.err
 
 set -euo pipefail
 
-# Array layout: 4 circuits × 4 partition modes = 16 tasks.
-CIRCUITS=("gausssum" "select" "distinct" "lcb")
-PARTITIONS=("topo_bal" "unbal" "nonxor_bal" "min_max_in")
-SHARES="${SHARES:-2}"
-OUTPUT_DIR="benchmark/csv_shares_${SHARES}"
+if (( $# != 5 )); then
+    echo "Usage: sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT" >&2
+    exit 2
+fi
+circuit="$1"
+clients="$2"
+gate_partition="$3"
+owners_dir="$4"
+base_port="$5"
 
-CIRC_IDX=$(( SLURM_ARRAY_TASK_ID / ${#PARTITIONS[@]} ))
-PART_IDX=$(( SLURM_ARRAY_TASK_ID % ${#PARTITIONS[@]} ))
-CURRENT_CIRC="${CIRCUITS[$CIRC_IDX]}"
-CURRENT_PART="${PARTITIONS[$PART_IDX]}"
-
-# Navigate to project root and setup paths
 cd "$SLURM_SUBMIT_DIR"
-export LD_LIBRARY_PATH="$(pwd)/../utils/emp-tool/install/lib:${LD_LIBRARY_PATH:-}"
-mkdir -p "$OUTPUT_DIR" logs
+owners_file="$owners_dir/$circuit-$clients.txt"
+if [[ ! -r "$owners_file" ]]; then
+    echo "Missing ownership file: $owners_file" >&2
+    exit 1
+fi
+for file in bin/setup bin/client bin/evaluator bin/relay; do
+    if [[ ! -x "$file" ]]; then
+        echo "Build the network programs first: missing $file" >&2
+        exit 1
+    fi
+done
+for file in bin/lookup_12.mmap.bin bin/lookup_20.mmap.bin; do
+    if [[ ! -s "$file" ]]; then
+        echo "Generate the lookup tables first: missing $file" >&2
+        exit 1
+    fi
+done
 
-# Ensure the lookup tables are accessible (working dir + bin/)
-cp bin/lookup_12.bin . 2>/dev/null || true
+K="${K:-8}"
+D="${D:-2}"
+NB="${NB:-8}"
+SHARES="${SHARES:-2}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+output_dir="benchmark/phoenix"
+mkdir -p "$output_dir"
+run="$output_dir/$circuit-$clients-$gate_partition-$SLURM_JOB_ID"
 
-BASE_PORT=$(( 4000 + SLURM_ARRAY_TASK_ID * 1500 ))
-
-# Hand all granted CPUs to OpenMP for parallel OT-ARE / PXT-ARE encoding.
-export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-24}"
-
-# Increase limits for client spawning (N up to 1024)
-ulimit -u 8192
-ulimit -n 8192
-
-echo "Task ID: $SLURM_ARRAY_TASK_ID | Circuit: $CURRENT_CIRC | Partition: $CURRENT_PART"
-echo "Node: $SLURMD_NODENAME | BasePort: $BASE_PORT | Threads: $OMP_NUM_THREADS"
-echo "Shares per encoding: $SHARES | CSV directory: $OUTPUT_DIR | Source: $(git describe --always --dirty)"
-
-EVAL_ARGS=(
-    --benchmark --spawn-clients
-    --circuit   "$CURRENT_CIRC"
-    --partition "$CURRENT_PART"
-    --n-min 8 --n-max 1024
-    --K 8 --D 2 --NB 8
-    --shares "$SHARES"
-    --port "$BASE_PORT"
-    --csv "$OUTPUT_DIR/audit_${CURRENT_CIRC}_${CURRENT_PART}.csv"
-)
-./bin/evaluator "${EVAL_ARGS[@]}"
-
-echo "Done with $CURRENT_CIRC / $CURRENT_PART."
+printf 'Circuit=%s clients=%s gate_partition=%s K=%s D=%s NB=%s shares=%s omp_threads_per_client=%s\n' \
+    "$circuit" "$clients" "$gate_partition" "$K" "$D" "$NB" "$SHARES" "$OMP_NUM_THREADS"
+srun python3 run_experiment.py --out "$run" --port "$base_port" -- \
+    --circuit "$circuit" --clients "$clients" --partition "$gate_partition" \
+    --K "$K" --D "$D" --NB "$NB" --shares "$SHARES" --input-owners "$owners_file"
