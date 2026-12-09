@@ -41,7 +41,6 @@ struct PXTReceiverEnc {
 class PermXOTARE {
     StringOTARE ot;     // OT with message length 2*ell_A
     int ell_A;          // wire label length (outer)
-    std::mt19937 rng;
 
     std::vector<int> xorVec(const std::vector<int>& a, const std::vector<int>& b) {
         std::vector<int> r(a.size());
@@ -52,17 +51,19 @@ class PermXOTARE {
         std::vector<int> r = a; r.insert(r.end(), b.begin(), b.end()); return r;
     }
     std::vector<int> randBits(int n) {
-        std::vector<int> v(n);
-        std::uniform_int_distribution<int> d(0, 1);
-        for (auto& x : v) x = d(rng);
-        return v;
+        std::vector<unsigned char> bytes((n + 7) / 8);
+        std::vector<int> bits(n);
+        fillAREPrivateBytes(bytes.data(), static_cast<int>(bytes.size()));
+        for (int i = 0; i < n; ++i)
+            bits[i] = (bytes[i / 8] >> (i % 8)) & 1;
+        return bits;
     }
 
 public:
     // ell_A = wire label length; OT internally uses 2*ell_A bit messages
     // lambda: zero-padding length for String OT-ARE security
     PermXOTARE(int ell = 4, int lambda = 8)
-        : ot(2*ell, lambda), ell_A(ell), rng(std::random_device{}()) {}
+        : ot(2*ell, lambda), ell_A(ell) {}
 
     void Setup(bool build_table = true) { ot.Setup(build_table); }
     bool LoadTable(const std::string& path) { return ot.LoadTable(path); }

@@ -2,12 +2,13 @@
 #include "gc_protocol.h"
 #include "circuit_stats.h"
 #include "gaussian_noise.h"
+#include "workload_noise.h"
 #include "../secure-shuffler/crypto.h"
 #include <climits>
-#include <cmath>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sys/stat.h>
 
@@ -22,6 +23,7 @@ struct SetupArgs {
     std::string input_owners_file;
     bool benchmark_fixture = false;
     bool sample_gaussian = false;
+    bool sample_noise = false;
     bool circuit_stats = false;
     std::string dump_gates;
     std::string csv_file;
@@ -49,6 +51,7 @@ static SetupArgs parseArgs(int argc, char** argv) {
         else if (arg == "--input-owners") a.input_owners_file = value();
         else if (arg == "--benchmark-fixture") a.benchmark_fixture = true;
         else if (arg == "--sample-gaussian") a.sample_gaussian = true;
+        else if (arg == "--sample-noise") a.sample_noise = true;
         else if (arg == "--circuit-stats") a.circuit_stats = true;
         else if (arg == "--dump-gates") { a.dump_gates = value(); a.circuit_stats = true; }
         else if (arg == "--csv" || arg == "-o") a.csv_file = value();
@@ -59,6 +62,12 @@ static SetupArgs parseArgs(int argc, char** argv) {
     if (!a.circuit_stats && a.out.empty()) throw std::invalid_argument("--out is required");
     if (a.sample_gaussian && a.circuit != "gausssum")
         throw std::invalid_argument("--sample-gaussian requires --circuit gausssum");
+    if (a.sample_noise && a.circuit != "gausssum") {
+        if (!workload_noise::supports(a.circuit))
+            throw std::invalid_argument("--sample-noise requires gausssum, select, distinct, distincthist, or lcb");
+        if (!workload_noise::supportedWidth(a.circuit == "lcb" ? a.K : a.NB))
+            throw std::invalid_argument("Client noise sampling requires a noise width between 1 and 30 bits");
+    }
     if (a.benchmark_fixture && (a.K < 1 || a.K > 30 || a.NB < 1 || a.NB > 30 || a.D < 1))
         throw std::invalid_argument("Invalid dimensions for benchmark fixture sampling");
     return a;
@@ -115,21 +124,18 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
     }
 
     if (a.circuit == "distinct" || a.circuit == "distincthist") {
-        const double epsilon = 1.0;
         const int max_val = (1 << K) - 1;
-        const int noise_max = (1 << (NB - 1)) - 1;
-        const int noise_min = -(1 << (NB - 1));
         std::uniform_int_distribution<int> val_dist(0, max_val);
-        std::exponential_distribution<double> exp_dist(epsilon);
-        std::uniform_int_distribution<int> sign_dist(0, 1);
         for (int c = 0; c < N; c++) {
             int x_i = val_dist(rng);
             for (int b = 0; b < K; b++)
                 bits[c * K + b] = (x_i >> b) & 1;
         }
-        double z_d = (sign_dist(rng) ? 1.0 : -1.0) * exp_dist(rng);
-        int z = std::clamp((int)std::round(z_d), noise_min, noise_max);
-        uint32_t z_u = (uint32_t)(z & ((1u << NB) - 1));
+        if (a.sample_noise) {
+            bits.resize(N * K);
+            return bits;
+        }
+        const uint32_t z_u = workload_noise::sampleLaplace(rng, NB, 1.0);
         for (int b = 0; b < NB; b++)
             bits[N * K + b] = (z_u >> b) & 1;
         if (a.circuit == "distincthist")
@@ -139,19 +145,18 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
 
     if (a.circuit == "select") {
         // One-hot votes + Gumbel(0, 2/epsilon), biased into unsigned NB bits.
-        const double epsilon = 1.0;
         const int D = a.D;
-        const int noise_mid = 1 << (NB - 1);
-        const int noise_max = (1 << NB) - 1;
         std::uniform_int_distribution<int> choice_dist(0, D - 1);
-        std::uniform_real_distribution<double> u01(1e-12, 1.0);
         for (int i = 0; i < N; i++) {
             int pick = choice_dist(rng);
             bits[i * D + pick] = 1;
         }
+        if (a.sample_noise) {
+            bits.resize(N * D);
+            return bits;
+        }
         for (int j = 0; j < D; j++) {
-            double g = -2.0 * std::log(-std::log(u01(rng))) / epsilon;
-            int g_u = std::clamp((int)std::round(g + noise_mid), 0, noise_max);
+            const int g_u = workload_noise::sampleGumbel(rng, NB);
             for (int b = 0; b < NB; b++)
                 bits[N * D + j * NB + b] = (g_u >> b) & 1;
         }
@@ -159,19 +164,12 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
     }
 
     if (a.circuit == "lcb") {
-        // One Lap(0, log(T)/eps) sample per (Fenwick node i in [1,T], dimension dim in [0,D)), bit-decomposed as K-bit two's complement. Sampled as sign * Exp(eps/log T)
-        const double epsilon = 1.0;
+        // One signed Laplace sample per Fenwick node and dimension.
         const int T = (a.T > 0) ? a.T : N;
         const int d = a.D;
         const int D = d + d * d;
         const int max_val = (1 << K) - 1;
-        const int noise_max = (1 << (K - 1)) - 1;
-        const int noise_min = -(1 << (K - 1));
-        const double log_T = std::log((double)std::max(T, 2));
-        const double lap_rate = epsilon / log_T;  // E[|z|] = log T / eps
         std::uniform_int_distribution<int> val_dist(0, max_val);
-        std::exponential_distribution<double> exp_dist(lap_rate);
-        std::uniform_int_distribution<int> sign_dist(0, 1);
 
         const int total_data_bits = T * D * K;
         for (int t = 0; t < T; t++) {
@@ -182,11 +180,14 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
                     bits[base + b] = (v >> b) & 1;
             }
         }
+        if (a.sample_noise) {
+            bits.resize(total_data_bits);
+            return bits;
+        }
+        const double rate = workload_noise::lcbRate(T);
         for (int i = 1; i <= T; i++) {
             for (int dim = 0; dim < D; dim++) {
-                double z_d = (sign_dist(rng) ? 1.0 : -1.0) * exp_dist(rng);
-                int z = std::clamp((int)std::round(z_d), noise_min, noise_max);
-                uint32_t z_u = (uint32_t)(z & ((1u << K) - 1));
+                const uint32_t z_u = workload_noise::sampleLaplace(rng, K, rate);
                 int base = total_data_bits + ((i - 1) * D + dim) * K;
                 for (int b = 0; b < K; b++)
                     bits[base + b] = (z_u >> b) & 1;
@@ -237,8 +238,24 @@ static void writeGaussianSetup(const SetupArgs& args, const std::vector<int>& ow
     if (!file) throw std::runtime_error("Cannot write Gaussian setup");
 }
 
+static workload_noise::InputConfig makeNoiseConfig(const SetupArgs& args, const std::vector<int>& owners) {
+    const int width = args.circuit == "lcb" ? args.K : args.NB;
+    const int noise_end = static_cast<int>(owners.size()) - (args.circuit == "distincthist");
+    int first_wire = noise_end - width;
+    if (args.circuit == "select") first_wire = noise_end - args.D * width;
+    if (args.circuit == "lcb") first_wire = noise_end / 2;
+    const int owner = owners.at(first_wire);
+    if (!std::all_of(owners.begin() + first_wire, owners.begin() + noise_end,
+                     [owner](int other) { return other == owner; }))
+        throw std::invalid_argument("All noise wires must have the same input owner with --sample-noise");
+    const int rounds = args.T > 0 ? args.T : args.num_clients;
+    return {args.circuit, owner, first_wire, width, rounds};
+}
+
 static std::vector<int> writeSetup(const SetupArgs& args, emp::BristolFormat* circuit) {
     auto owners = readInputOwners(args, circuit->n1 + circuit->n2);
+    const auto noise = args.sample_noise && workload_noise::supports(args.circuit)
+        ? std::optional{makeNoiseConfig(args, owners)} : std::nullopt;
     auto partition = computePartitionByMode(circuit, args.num_clients, args.partition_mode, args.gamma);
     const auto inputs = planShuffledInputs(partition, *circuit, owners);
     umask(0077);
@@ -248,8 +265,15 @@ static std::vector<int> writeSetup(const SetupArgs& args, emp::BristolFormat* ci
     const auto private_dir = args.out / "private";
     std::filesystem::create_directory(public_dir);
     std::filesystem::create_directory(private_dir);
-    if (args.circuit == "gausssum" && (args.benchmark_fixture || args.sample_gaussian))
+    if (args.circuit == "gausssum" && (args.benchmark_fixture || args.sample_gaussian || args.sample_noise))
         writeGaussianSetup(args, owners, public_dir);
+    if (noise) {
+        std::ofstream file(public_dir / "noise.txt");
+        file << noise->circuit << ' ' << noise->owner << ' ' << noise->first_wire << ' '
+             << noise->width << ' ' << noise->rounds << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write client noise setup");
+    }
     for (int c = 0; c < args.num_clients; ++c) {
         auto pi = makePartitionInfo(partition, circuit, c);
         pi.shares = args.shares;

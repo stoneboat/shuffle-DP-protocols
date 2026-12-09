@@ -697,10 +697,9 @@ inline void sendEncodingShares(IO* io, const EncodedData* values, size_t count, 
         for (auto& value : remaining) {
             EncodedData share = value;
             if (s + 1 < shares) {
-                Fr r;
-                r.setByCSPRNG(); G1::mul(share.part1, pp.g1, r);
-                r.setByCSPRNG(); G2::mul(share.part2, pp.g2, r);
-                r.setByCSPRNG(); GT::pow(share.part3, pp.gT, r);
+                G1::mul(share.part1, pp.g1, sampleAREScalar());
+                G2::mul(share.part2, pp.g2, sampleAREScalar());
+                GT::pow(share.part3, pp.gT, sampleAREScalar());
                 G1::sub(value.part1, value.part1, share.part1);
                 G2::sub(value.part2, value.part2, share.part2);
                 GT inverse;

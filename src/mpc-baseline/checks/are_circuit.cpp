@@ -1,5 +1,6 @@
 // Evaluate public bit inputs using the original ARE builders and Boolean evaluator.
 #include "gc_protocol.h"
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -27,8 +28,10 @@ int main(int argc, char** argv) {
     if (inputs.size() != static_cast<size_t>(circuit->n1 + circuit->n2))
         throw std::invalid_argument("wrong input bit count");
     const auto wires = boolEvalAllWires(circuit.get(), inputs);
-    unsigned raw = 0;
-    for (int i = 0; i < circuit->n3; ++i)
-        raw |= unsigned(wires[circuit->num_wire - circuit->n3 + i]) << i;
+    int64_t raw = 0;
+    for (int i = 0; i < circuit->n3; ++i) {
+        const int64_t bit_value = int64_t(wires[circuit->num_wire - circuit->n3 + i]) << i;
+        raw += (workload == "distinct" && i == circuit->n3 - 1) ? -bit_value : bit_value;
+    }
     std::cout << raw << '\n';
 }

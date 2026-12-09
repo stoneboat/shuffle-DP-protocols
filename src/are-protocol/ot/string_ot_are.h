@@ -2,7 +2,6 @@
 
 #include "rabin_ot_are.h"
 #include <vector>
-#include <random>
 
 // ── Algorithm 8: 1-of-2 String OT ARE ────────────────────────────────────────
 //
@@ -11,7 +10,7 @@
 //    2. Pad: s_c = m_c || 0^λ,  s_{1-c} = m_{1-c} || 0^λ
 //    3. Instance 1: Rabin-OT sender with (b0=c,   s=s_c)
 //       Instance 2: Rabin-OT sender with (b0=1-c, s=s_{1-c})
-//    4. Output (enc1, enc2, c)
+//    4. Output (enc1, enc2)
 //
 //  EncodeReceiver(b):
 //    1. Rabin-OT receiver with b1=b for both instances
@@ -25,7 +24,6 @@
 struct SenderEncoding {
     EncodedData enc1;   // Rabin-OT sender enc: (b0=c,   s=m_c   || 0^λ)
     EncodedData enc2;   // Rabin-OT sender enc: (b0=1-c, s=m_{1-c} || 0^λ)
-    int c;              // random bit (public)
 };
 
 struct ReceiverEncoding {
@@ -38,7 +36,6 @@ private:
     RabinOTARE rabin_ot;
     int msg_len;    // length of each message in bits
     int lambda;     // zero-padding length (security parameter)
-    std::mt19937 rng;
 
 public:
     // msg_len: length of m_0, m_1 in bits
@@ -46,8 +43,7 @@ public:
     StringOTARE(int msg_len = 4, int lambda = 8)
         : rabin_ot(128, msg_len + lambda),
           msg_len(msg_len),
-          lambda(lambda),
-          rng(std::random_device{}()) {}
+          lambda(lambda) {}
 
     void Setup(bool build_table = true) {
         rabin_ot.Setup();
@@ -74,8 +70,9 @@ public:
     // Sender encodes two messages m_0, m_1 ∈ {0,1}^msg_len.
     SenderEncoding EncodeSender(const std::vector<int>& m0,
                                 const std::vector<int>& m1) {
-        std::uniform_int_distribution<int> bit_dist(0, 1);
-        int c = bit_dist(rng);
+        unsigned char random_byte;
+        fillAREPrivateBytes(&random_byte, 1);
+        const int c = random_byte & 1;
 
         const std::vector<int>& mc   = (c == 0) ? m0 : m1;
         const std::vector<int>& m1mc = (c == 0) ? m1 : m0;
@@ -94,7 +91,7 @@ public:
         std::vector<int> in2 = {1 - c};
         in2.insert(in2.end(), s_1mc.begin(), s_1mc.end());
 
-        return { rabin_ot.Encode(0, in1), rabin_ot.Encode(0, in2), c };
+        return { rabin_ot.Encode(0, in1), rabin_ot.Encode(0, in2) };
     }
 
     // Receiver encodes selection bit b ∈ {0,1}.

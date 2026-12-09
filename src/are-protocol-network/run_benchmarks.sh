@@ -40,9 +40,14 @@ first=1
 for (( n=2; n<=N_MAX; n*=2 )); do
     if (( n < N_MIN )); then continue; fi
     case_dir="$run_dir/$n"
-    python3 run_experiment.py --out "$case_dir" --port "$BASE_PORT" -- \
-        --circuit "$CIRCUIT" --partition "$PARTITION" --clients "$n" \
+    setup_options=(
+        --circuit "$CIRCUIT" --partition "$PARTITION" --clients "$n"
         --K "${K:-8}" --D "${D:-2}" --NB "${NB:-8}" --shares "${SHARES:-2}" --input-owners "$INPUT_OWNERS"
+    )
+    if [[ "${ARE_SAMPLE_NOISE:-0}" == 1 ]]; then
+        setup_options+=(--sample-noise)
+    fi
+    python3 run_experiment.py --out "$case_dir" --port "$BASE_PORT" -- "${setup_options[@]}"
     if (( first )); then
         cp "$case_dir/clients.csv" "$run_dir/clients.csv"
         cp "$case_dir/online.csv" "$run_dir/online.csv"

@@ -8,6 +8,9 @@
 #endif
 
 #include <mcl/bn.hpp>
+#include <openssl/bn.h>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -16,12 +19,50 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 using namespace mcl::bn;
+
+inline void fillAREPrivateBytes(unsigned char* bytes, int size) {
+    if (size != 0 && RAND_priv_bytes(bytes, size) != 1)
+        throw std::runtime_error("ARE random byte generation failed");
+}
+
+inline Fr sampleAREScalar() {
+    // The ARE setup initializes BN254 before any encoding or share generation.
+    static const auto order = [] {
+        char decimal[3 * sizeof(Fr) + 1];
+        if (Fr::getModulo(decimal, sizeof(decimal)) == 0)
+            throw std::runtime_error("Cannot read the ARE scalar modulus");
+
+        BIGNUM* parsed = nullptr;
+        const int digits = BN_dec2bn(&parsed, decimal);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> modulus(parsed, BN_free);
+        if (digits <= 0 || !modulus || BN_is_zero(modulus.get()) || BN_is_negative(modulus.get()))
+            throw std::runtime_error("Invalid ARE scalar modulus");
+        return modulus;
+    }();
+
+    std::unique_ptr<BIGNUM, decltype(&BN_clear_free)> draw(BN_new(), BN_clear_free);
+    if (!draw || BN_priv_rand_range(draw.get(), order.get()) != 1)
+        throw std::runtime_error("ARE random scalar generation failed");
+
+    unsigned char bytes[sizeof(Fr)];
+    const int width = static_cast<int>(Fr::getByteSize());
+    Fr scalar;
+    bool imported = false;
+    if (BN_bn2lebinpad(draw.get(), bytes, width) == width)
+        scalar.setArray(&imported, bytes, width);
+    OPENSSL_cleanse(bytes, sizeof(bytes));
+    if (!imported)
+        throw std::runtime_error("Cannot import the sampled ARE scalar");
+    return scalar;
+}
 
 struct PublicParams {
     G1 g1;
@@ -307,8 +348,7 @@ public:
 
     EncodedData Encode(int party_index, const std::vector<int>& x_input) {
         EncodedData enc;
-        Fr r;
-        r.setByCSPRNG();
+        const Fr r = sampleAREScalar();
 
         if (party_index == 0) {
             int b0 = x_input[0];

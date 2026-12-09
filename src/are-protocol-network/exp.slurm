@@ -50,6 +50,11 @@ run="$output_dir/$circuit-$clients-$gate_partition-$SLURM_JOB_ID"
 
 printf 'Circuit=%s clients=%s gate_partition=%s K=%s D=%s NB=%s shares=%s omp_threads_per_client=%s\n' \
     "$circuit" "$clients" "$gate_partition" "$K" "$D" "$NB" "$SHARES" "$OMP_NUM_THREADS"
-srun python3 run_experiment.py --out "$run" --port "$base_port" -- \
-    --circuit "$circuit" --clients "$clients" --partition "$gate_partition" \
+setup_options=(
+    --circuit "$circuit" --clients "$clients" --partition "$gate_partition"
     --K "$K" --D "$D" --NB "$NB" --shares "$SHARES" --input-owners "$owners_file"
+)
+if [[ "${ARE_SAMPLE_NOISE:-0}" == 1 ]]; then
+    setup_options+=(--sample-noise)
+fi
+srun python3 run_experiment.py --out "$run" --port "$base_port" -- "${setup_options[@]}"

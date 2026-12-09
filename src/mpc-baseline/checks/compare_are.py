@@ -31,8 +31,8 @@ def main():
             completed = subprocess.run([args.checker.resolve(), workload, str(n), str(d)],
                                        input=definition, text=True, capture_output=True, check=True)
             raw = int(completed.stdout)
-            # ARE computes (count - 1) plus the unsigned two's-complement byte.
-            interpreted = raw if d else raw + 1 - ((1 << 8) if DISTINCT_OFFSET < 0 else 0)
+            # The checker decodes the signed sum. Restore the first distinct element.
+            interpreted = raw if workload == "selection" else raw + 1
             records.append(dict(workload=workload, clients=n, candidates=d or "",
                                 are_raw=raw, are_interpreted=interpreted, expected=expected,
                                 passed=int(interpreted == expected)))

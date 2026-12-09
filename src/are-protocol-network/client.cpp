@@ -1,6 +1,7 @@
 #include "net_serialize.h"
 #include "gc_protocol.h"
 #include "gaussian_noise.h"
+#include "workload_noise.h"
 #include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
 #include <cstring>
@@ -115,7 +116,8 @@ int main(int argc, char** argv) try {
     const auto pi = readPartition(args.setup, c);
     if (args.base_port < 1 || args.base_port > 65535 || pi.num_clients > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
-    gaussian_noise::supplyInput(args.setup, pi, args.input_bits);
+    if (!workload_noise::supplyInput(args.setup, pi, args.input_bits))
+        gaussian_noise::supplyInput(args.setup, pi, args.input_bits);
     if (args.input_bits.size() != pi.owned_inputs.size()
         || args.input_bits.find_first_not_of("01") != std::string::npos)
         throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");

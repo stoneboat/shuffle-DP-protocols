@@ -15,14 +15,16 @@ static void appendBits(std::vector<int>& bits, int width, unsigned value) {
     }
 }
 
-static int evaluate(std::unique_ptr<emp::BristolFormat> circuit, const std::vector<int>& inputs) {
+static int evaluate(std::unique_ptr<emp::BristolFormat> circuit, const std::vector<int>& inputs,
+                    bool signed_output = false) {
     if (inputs.size() != static_cast<size_t>(circuit->n1 + circuit->n2)) {
         throw std::runtime_error("fixture width differs from ARE input width");
     }
     const auto wires = boolEvalAllWires(circuit.get(), inputs);
     int output = 0;
     for (int i = 0; i < circuit->n3; ++i) {
-        output |= wires[circuit->num_wire - circuit->n3 + i] << i;
+        const int bit_value = wires[circuit->num_wire - circuit->n3 + i] << i;
+        output += (signed_output && i == circuit->n3 - 1) ? -bit_value : bit_value;
     }
     return output;
 }
@@ -64,8 +66,8 @@ int main() {
         }
         appendBits(bits, 8, static_cast<unsigned>(laplace) & 255U);
         const auto circuit = buildDistinctElementsCircuit(clients, 8, 8);
-        const int raw = evaluate(std::unique_ptr<emp::BristolFormat>(circuit), bits);
-        const int normalized = raw + 1 - (laplace < 0 ? 256 : 0);
+        const int raw = evaluate(std::unique_ptr<emp::BristolFormat>(circuit), bits, true);
+        const int normalized = raw + 1;
         const std::set<int> unique(values.begin(), values.begin() + clients);
         const int expected = static_cast<int>(unique.size()) + laplace;
         std::cout << "distinct n=" << clients << " ARE=" << raw

@@ -14,7 +14,7 @@ This repository implements the Balanced ARE garbled-circuit protocol in C++. The
 
 ## Build on Linux x86-64
 
-Use a C++17 compiler with OpenMP, GNU Make, CMake, OpenSSL development headers and libraries, libsodium development files and pkg-config, and a CPU with AES, PCLMUL and SSSE3 support. The commands below use GCC 12.3, Herumi mcl v3.08 and EMP-tool 0.3.0. Start at the repository root. On a machine with existing installations, set `MCL_DIR` and `EMP_DIR` to their absolute install prefixes and skip the dependency builds.
+Use a C++17 compiler with OpenMP, GNU Make, CMake, development headers and libraries for OpenSSL 1.1.1 or newer, libsodium development files and pkg-config, and a CPU with AES, PCLMUL and SSSE3 support. The commands below use GCC 12.3, Herumi mcl v3.08 and EMP-tool 0.3.0. Start at the repository root. On a machine with existing installations, set `MCL_DIR` and `EMP_DIR` to their absolute install prefixes and skip the dependency builds.
 
 ```bash
 mkdir -p src/utils
@@ -49,7 +49,7 @@ src/are-protocol/bin/string_ot_are
 src/are-protocol/bin/permxor_are
 ```
 
-The network Makefile also declares `make test` for input shares, selection and circuit statistics. The merged branch lacks `test_input_shares.cpp`, `test_selection.cpp` and `test_circuit_stats.cpp`, so that target cannot run from this checkout. The setup program can exercise circuit generation and statistics directly, including a per-gate dump. From `src/are-protocol-network/`:
+The network Makefile also declares tests for input shares, selection and circuit statistics. Run `make -C src/are-protocol-network bin/test_selection` with the same build options as above, then run `src/are-protocol-network/bin/test_selection`. The aggregate `make test` target also references `test_input_shares.cpp` and `test_circuit_stats.cpp`, which are absent from this checkout. The setup program can exercise circuit generation and statistics directly, including a per-gate dump. From `src/are-protocol-network/`:
 
 ```bash
 out=$(mktemp -d)
@@ -71,6 +71,8 @@ OMP_NUM_THREADS=1 python3 run_experiment.py --out benchmark/example --port 12345
 ```
 
 The local launcher starts the relay and clients with synthetic inputs. Supply `--input-owners` with one client ID per input wire, in circuit order. For a known-answer run with separate processes, use the [Gaussian-sum runner](src/secure-shuffler/README.md#reproduce-the-p3-loopback-integration). Use `--port` to reserve a free range of `2N + 1` ports and `--shares` to set the number of shares per encoding (default `2`). For a benchmark sweep, give `--input-owners` a directory with files named `CIRCUIT-N.txt`. The sweep reads that directory from `INPUT_OWNERS`. The Slurm job takes it as an argument.
+
+Pass `--sample-noise` to `bin/setup` or after `--` in `run_experiment.py` to have a client sample noise locally for `select`, `distinct`, `distincthist`, `lcb`, or `gausssum`. For sweeps and Slurm jobs, set `ARE_SAMPLE_NOISE=1`. Assign every noise wire to the same client in `--input-owners`. Leave the public constant wire of `distincthist` or `gausssum` in the ownership map. Each input file contains only the client's data bits, in wire order. Clients sample before the benchmark's online timer starts. The sampling client must keep the noise private from the evaluator.
 
 - `bash run_benchmarks.sh CIRCUIT MODE N_MIN N_MAX BASE_PORT` sweeps powers of two and writes `benchmark/csv/audit_<circuit>_<mode>.csv`. Repeating a pair reuses that filename. Each sweep also saves the online summary in its run directory.
 - On Phoenix, each `sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT` submits one circuit and client count. Run `mkdir -p logs` before submitting. Generate the public owner files with `python3 generate_input_owners.py --out owners --clients 8 16 --noise-owner ID`, using an explicit client ID for synthetic noise input. Use matching `K`, `D` and `NB` settings in generation and submission. Each job writes a separate directory under `benchmark/phoenix/` with the Slurm job ID in its name.
