@@ -43,7 +43,8 @@ def main():
     with jobs.open("a+", newline="") as ledger:
         fcntl.flock(ledger, fcntl.LOCK_EX)
         ledger.seek(0)
-        submitted = {row["case"] for row in csv.DictReader(ledger, delimiter="\t")}
+        submitted = {row["case"] for row in csv.DictReader(ledger, delimiter="\t")
+                     if not row["case"].startswith("lcb-n")}
         writer = csv.writer(ledger, delimiter="\t", lineterminator="\n")
         if ledger.tell() == 0:
             writer.writerow(("case", "clients", "fixture", "partition", "memory_GiB", "job_id"))
@@ -62,13 +63,16 @@ def main():
                 base_port = port
                 port += 2 * n + 1
                 case = "-".join((workload, *method, f"n{n}"))
+                if workload == "lcb":
+                    case = f"lcb-discrete-n{n}"
                 if case in submitted:
                     continue
                 if slots == 0:
                     break
                 fixture = fixture_path(fixtures, workload, n, dimension, 1)
+                memory = 1536 if workload == "lcb" and n == 1024 else 768
                 result = subprocess.run(["sbatch", "--parsable", "--export=ALL", *allocation, "--cpus-per-task=12",
-                                         "--mem=768G", "--time=48:00:00", f"--job-name=are-{case}",
+                                         f"--mem={memory}G", "--time=48:00:00", f"--job-name=are-{case}",
                                          "exp.slurm", "--fixture", fixture, "both", str(base_port), *method],
                                         env=env, capture_output=True, text=True)
                 if result.returncode:
@@ -77,7 +81,7 @@ def main():
                 job = result.stdout.strip().split(";")[0]
                 if not job.isdecimal():
                     raise RuntimeError(f"Check squeue for are-{case}; sbatch returned {result.stdout!r}")
-                writer.writerow((case, n, fixture.name, "both", 768, job))
+                writer.writerow((case, n, fixture.name, "both", memory, job))
                 ledger.flush()
                 os.fsync(ledger.fileno())
                 slots -= 1

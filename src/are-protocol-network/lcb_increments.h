@@ -21,22 +21,42 @@ inline int bitLength(int n) {
 }
 
 struct Layout {
-    int rounds, dimension, width;
+    int rounds, dimension, width, noise_width;
+    bool modular;
     int coordinates, values, delta_width, increment_width, prefix_width;
 
-    Layout(int rounds, int dimension, int width)
-        : rounds(rounds), dimension(dimension), width(width) {
-        if (rounds < 1 || dimension < 1 || width < 1 || width > 30)
+    Layout(int rounds, int dimension, int width, int node_noise_width = 0)
+        : rounds(rounds), dimension(dimension), width(width),
+          noise_width(node_noise_width ? node_noise_width : width), modular(node_noise_width != 0) {
+        if (rounds < 1 || dimension < 1 || width < 1 || width > 30 || noise_width < width || noise_width > 64)
             throw std::invalid_argument("Invalid LCB dimensions");
         const int64_t count = int64_t(dimension) * (int64_t(dimension) + 1);
         delta_width = width + bitLength(bitLength(rounds) - 1);
         increment_width = std::max(width + 1, delta_width) + 1;
-        prefix_width = width + bitLength(rounds - 1) + 2;
+        if (modular && noise_width < width + bitLength(rounds) - 1)
+            throw std::invalid_argument("LCB word is too narrow for the interval adder");
+        prefix_width = modular ? noise_width : width + bitLength(rounds - 1) + 2;
         const int gates_per_value = 2 + 5 * (width - 1) + 2 * (increment_width - width) - 1;
         if (count > INT_MAX / rounds || count * rounds > INT_MAX / (4 * gates_per_value))
             throw std::invalid_argument("LCB circuit exceeds Bristol gate index range");
+        if (count * rounds > INT_MAX / (width + noise_width))
+            throw std::invalid_argument("LCB circuit exceeds Bristol input index range");
         coordinates = static_cast<int>(count);
         values = rounds * coordinates;
+    }
+
+    uint64_t sensitivity() const {
+        return uint64_t(bitLength(rounds)) * coordinates * ((uint64_t(1) << width) - 1);
+    }
+
+    static Layout forRelease(int rounds, int dimension, int width) {
+        const Layout shape(rounds, dimension, width);
+        const auto scale = shape.sensitivity();
+        const auto tail = 2 * __uint128_t(scale) * (41 + bitLength(shape.values) + bitLength(rounds));
+        auto limit = uint64_t(rounds) * ((uint64_t(1) << width) - 1) + tail;
+        int bits = 1;
+        for (; limit; limit >>= 1) ++bits;
+        return Layout(rounds, dimension, width, bits);
     }
 
     int dataBits() const { return values * width; }
@@ -49,7 +69,10 @@ inline std::optional<Layout> readLayout(const std::filesystem::path& path) {
     int rounds, dimension, width;
     if (!(file >> rounds >> dimension >> width))
         throw std::runtime_error("Invalid LCB layout in " + path.string());
-    return Layout(rounds, dimension, width);
+    file >> std::ws;
+    int noise_width = 0;
+    if (!file.eof() && !(file >> noise_width)) throw std::runtime_error("Invalid LCB noise width");
+    return Layout(rounds, dimension, width, noise_width);
 }
 
 inline int64_t readSigned(std::string_view bits, size_t start, int width) {
@@ -59,7 +82,7 @@ inline int64_t readSigned(std::string_view bits, size_t start, int width) {
     return value;
 }
 
-inline void appendBits(std::string& bits, int64_t value, int width) {
+inline void appendBits(std::string& bits, uint64_t value, int width) {
     for (int b = 0; b < width; ++b)
         bits.push_back('0' + ((static_cast<uint64_t>(value) >> b) & 1));
 }

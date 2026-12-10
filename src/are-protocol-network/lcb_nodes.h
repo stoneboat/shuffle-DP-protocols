@@ -6,11 +6,11 @@
 namespace lcb {
 
 inline emp::BristolFormat* buildNodeCircuit(const Layout& layout) {
-    const int inputs = 2 * layout.dataBits();
+    const int inputs = layout.dataBits() + layout.values * layout.noise_width;
     int next_wire = inputs;
     std::vector<int> gates;
     auto emit = [&](int a, int b, int dest, int type) {
-        if (gates.size() > INT_MAX - 4) throw std::length_error("LCB circuit exceeds Bristol gate index range");
+        if (gates.size() > INT_MAX - 4 || int64_t(inputs) + int64_t(gates.size() / 4) + 1 >= INT_MAX) throw std::length_error("LCB circuit exceeds Bristol gate index range");
         gates.insert(gates.end(), {a, b, dest, type});
     };
     auto gate = [&](int a, int b, int type) {
@@ -50,9 +50,9 @@ inline emp::BristolFormat* buildNodeCircuit(const Layout& layout) {
             for (int span = 1; span < (t & -t); span *= 2)
                 sum = add(sum, sums[index - span * layout.coordinates], true);
 
-            std::vector<int> noise(layout.width);
-            std::iota(noise.begin(), noise.end(), layout.dataBits() + data);
-            noise.resize(sum.size() + 2, noise.back());
+            std::vector<int> noise(layout.noise_width);
+            std::iota(noise.begin(), noise.end(), layout.dataBits() + index * layout.noise_width);
+            if (!layout.modular) noise.resize(sum.size() + 2, noise.back());
             const auto noisy = add(sum, noise, false);
             const int zero = gate(data, data, XOR_GATE);
             for (int bit = 0; bit < layout.prefix_width; ++bit) {
@@ -75,7 +75,7 @@ inline std::string prefixesFromNodes(const Layout& layout, std::string_view node
         const int parent = t & (t - 1);
         for (int c = 0; c < layout.coordinates; ++c) {
             const int index = (t - 1) * layout.coordinates + c;
-            int64_t value = readSigned(nodes, size_t(index) * width, width);
+            uint64_t value = readSigned(nodes, size_t(index) * width, width);
             if (parent) {
                 const int earlier = (parent - 1) * layout.coordinates + c;
                 value += readSigned(prefixes, size_t(earlier) * width, width);

@@ -10,6 +10,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from comparison_fixtures import Fixture
+from discrete_noise import lcb_scale
 
 
 def wait_until(condition, children, deadline):
@@ -60,6 +61,18 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
         row["distinct_circuit"] = method.read_text().strip() if method.exists() else "bitonic_sort"
     if "lcb_circuit" in evaluator:
         row["lcb_circuit"] = evaluator["lcb_circuit"]
+        layout = public / "lcb-nodes.txt"
+        fields = layout.read_text().split() if layout.is_file() else []
+        if len(fields) == 4:
+            rounds, dimension, data_bits, noise_bits = map(int, fields)
+            source = "private" if (public / "noise.txt").exists() else "supplied"
+            if fixture and fixture.legacy_lcb:
+                source = "legacy_fixture"
+            row.update(lcb_dimension=dimension, lcb_noise_bits=noise_bits, lcb_noise_source=source)
+            if source == "private" or fixture:
+                row["lcb_noise_ownership"] = "per_round"
+            if source == "private" or (fixture and not fixture.legacy_lcb):
+                row["lcb_noise_scale"] = lcb_scale(rounds, dimension + dimension**2, data_bits)
     prefix = "[Evaluator] Output bits:"
     outputs = [line for line in (out / "analyzer.log").read_text().splitlines() if line.startswith(prefix)]
     if fixture is not None:
@@ -185,6 +198,8 @@ def main():
                     "--NB", "8", "--D", str(fixture.dimension or 2), "--partition", args.fixture_partition,
                     "--shares", str(args.fixture_shares), "--input-owners", owners,
                 ]
+                if circuit == "lcb":
+                    args.setup_options.append("--supplied-lcb-noise")
                 if circuit == "distinct" and args.fixture_distinct_method is not None:
                     args.setup_options.extend(["--distinct-method", args.fixture_distinct_method])
                 run(args, fixture)

@@ -1,69 +1,29 @@
 #pragma once
 
 #include "net_serialize.h"
-#include <openssl/bn.h>
+#include "discrete_noise.h"
 #include <memory>
 
 namespace gaussian_noise {
 
-using BigInt = std::unique_ptr<BIGNUM, decltype(&BN_clear_free)>;
-
-inline void check(int ok) {
-    if (ok != 1) throw std::runtime_error("Discrete Gaussian arithmetic failed");
-}
-
-inline BigInt integer(uint64_t value = 0) {
-    static_assert(sizeof(BN_ULONG) >= sizeof(value), "The sampler requires 64-bit OpenSSL words");
-    BigInt result(BN_new(), BN_clear_free);
-    if (!result) throw std::runtime_error("Cannot allocate a discrete Gaussian integer");
-    check(BN_set_word(result.get(), value));
-    return result;
-}
-
-// Canonne, Kamath and Steinke, Algorithm 1.
-inline bool bernoulliExp(const BIGNUM* numerator, const BIGNUM* denominator) {
-    auto remaining = integer();
-    auto bound = integer();
-    auto draw = integer();
-    if (!BN_copy(remaining.get(), numerator) || !BN_copy(bound.get(), denominator))
-        throw std::runtime_error("Cannot copy a discrete Gaussian integer");
-    while (BN_cmp(remaining.get(), denominator) > 0) {
-        if (!bernoulliExp(denominator, denominator)) return false;
-        check(BN_sub(remaining.get(), remaining.get(), denominator));
-    }
-    bool accept = true;
-    for (;;) {
-        check(BN_rand_range(draw.get(), bound.get()));
-        if (BN_cmp(draw.get(), remaining.get()) >= 0) return accept;
-        accept = !accept;
-        check(BN_add(bound.get(), bound.get(), denominator));
-    }
-}
+using discrete_noise::check;
+using discrete_noise::integer;
+using discrete_noise::bernoulliExp;
 
 inline int64_t sample(uint64_t sigma, int64_t limit) {
     if (sigma == 0 || limit < 1) throw std::invalid_argument("Invalid discrete Gaussian parameters");
     std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> context(BN_CTX_new(), BN_CTX_free);
     if (!context) throw std::runtime_error("Cannot allocate a discrete Gaussian context");
     const auto scale = integer(sigma);
-    const auto one = integer(1);
-    const auto two = integer(2);
     const auto cap = integer(limit);
-    auto offset = integer();
-    auto magnitude = integer();
     auto exponent = integer();
     auto denominator = integer();
     check(BN_sqr(denominator.get(), scale.get(), context.get()));
     check(BN_lshift1(denominator.get(), denominator.get()));
     // Algorithms 2 and 3 with t = sigma. The acceptance exponent is (|Y| - sigma)^2 / (2 sigma^2).
     for (;;) {
-        check(BN_rand_range(offset.get(), scale.get()));
-        if (!bernoulliExp(offset.get(), scale.get())) continue;
-        check(BN_copy(magnitude.get(), offset.get()) != nullptr);
-        while (bernoulliExp(one.get(), one.get()))
-            check(BN_add(magnitude.get(), magnitude.get(), scale.get()));
-        check(BN_rand_range(offset.get(), two.get()));
-        const bool negative = BN_is_one(offset.get());
-        if (negative && BN_is_zero(magnitude.get())) continue;
+        bool negative;
+        auto magnitude = discrete_noise::laplaceMagnitude(scale.get(), negative);
         check(BN_sub(exponent.get(), magnitude.get(), scale.get()));
         check(BN_sqr(exponent.get(), exponent.get(), context.get()));
         if (!bernoulliExp(exponent.get(), denominator.get())) continue;

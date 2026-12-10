@@ -9,6 +9,7 @@ import tempfile
 from typing import Union
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/mpc-baseline/programs"))
+from discrete_noise import bernoulli_exp, discrete_laplace, lcb_scale, lcb_word_bits, signed_word
 from reference import gaussian_sum, noisy_prefixes
 
 
@@ -16,9 +17,10 @@ FORMAT = "are-comparison-v1"
 WORKLOADS = ("selection", "distinct", "gausssum", "lcb")
 
 
-def fixture_path(root, workload, clients, dimension, repetition):
+def fixture_path(root, workload, clients, dimension, repetition, *, legacy_lcb=False):
     size = f"n{clients}-d{dimension}" if workload in ("selection", "lcb") else f"n{clients}"
-    return root / f"{workload}-{size}-r{repetition:02d}.txt"
+    mechanism = "-discrete" if workload == "lcb" and not legacy_lcb else ""
+    return root / f"{workload}-{size}{mechanism}-r{repetition:02d}.txt"
 
 
 def expected_release(workload, rows, noise, bit_width=8):
@@ -30,7 +32,8 @@ def expected_release(workload, rows, noise, bit_width=8):
     if workload == "gausssum":
         return gaussian_sum([row[0] for row in rows], noise[0], bit_width)
     width = len(rows[0])
-    return noisy_prefixes(rows, [noise[i:i + width] for i in range(0, len(noise), width)])
+    return noisy_prefixes(rows, [noise[i:i + width] for i in range(0, len(noise), width)],
+                          lcb_word_bits(len(rows), width, bit_width))
 
 
 @dataclass
@@ -42,6 +45,7 @@ class Fixture:
     noise: list
     expected: Union[int, list]
     bit_width: int = 8
+    legacy_lcb: bool = False
 
     @classmethod
     def read(cls, path):
@@ -62,7 +66,9 @@ class Fixture:
                 expected = int(scalar)
             rows = [list(map(int, line.split())) for line in data]
             noise = list(map(int, noise_line.split()))
-            if version != FORMAT or workload not in WORKLOADS:
+            legacy_lcb = workload == "lcb" and version == FORMAT
+            current_format = "lcb-discrete-v2" if workload == "lcb" else FORMAT
+            if (version != current_format and not legacy_lcb) or workload not in WORKLOADS:
                 raise ValueError("unsupported fixture version or workload")
             if clients < 2 or clients != len(rows) or not 0 <= owner < clients:
                 raise ValueError("inconsistent client count or noise owner")
@@ -89,6 +95,9 @@ class Fixture:
                     raise ValueError("invalid data width or value")
                 count = clients * width if workload == "lcb" else 1
                 low, high = -(1 << (bit_width - 1)), max_value // 2
+                if workload == "lcb" and not legacy_lcb:
+                    half = 1 << (lcb_word_bits(clients, width, bit_width) - 1)
+                    low, high = -half, half - 1
                 if workload == "gausssum":
                     high = clients * max_value
                     low = -high
@@ -98,13 +107,13 @@ class Fixture:
                 raise ValueError("expected release disagrees with the plaintext reference")
         except (OSError, ValueError) as error:
             raise ValueError(f"{path}: {error}") from error
-        return cls(workload, dimension, owner, rows, noise, expected, bit_width)
+        return cls(workload, dimension, owner, rows, noise, expected, bit_width, legacy_lcb)
 
     def write(self, path):
         release = self.expected if isinstance(self.expected, list) else [self.expected]
         width = [self.bit_width] if self.workload in ("gausssum", "lcb") else []
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="ascii") as file:
-            print(FORMAT, file=file)
+            print("lcb-discrete-v2" if self.workload == "lcb" and not self.legacy_lcb else FORMAT, file=file)
             print(self.workload, len(self.rows), self.dimension, self.noise_owner, *width, *release, file=file)
             print(*self.noise, file=file)
             for row in self.rows:
@@ -118,7 +127,7 @@ class Fixture:
 
         owners = []
         gaussian = self.workload == "gausssum"
-        noise_width = self.bit_width if self.workload == "lcb" else 8
+        noise_width = lcb_word_bits(len(self.rows), len(self.rows[0]), self.bit_width) if self.workload == "lcb" else 8
         if gaussian:
             limit = len(self.rows) * ((1 << self.bit_width) - 1)
             noise_width = max(8, limit.bit_length() + 1)
@@ -130,13 +139,15 @@ class Fixture:
             data = "".join(bits(value, data_width) for value in row)
             owners.extend([str(client)] * len(data))
             if self.workload == "lcb":
-                start = client * len(data)
-                local_noise = noise_bits[start:start + len(data)]
+                row_bits = len(row) * noise_width
+                start = client * row_bits
+                local_noise = noise_bits[start:start + row_bits]
             else:
                 local_noise = noise_bits if client == self.noise_owner else ""
             (directory / f"client-{client}.txt").write_text(data + local_noise + "\n", encoding="ascii")
         if self.workload == "lcb":
-            owners *= 2
+            for client, row in enumerate(self.rows):
+                owners.extend([str(client)] * (len(row) * noise_width))
         else:
             owners.extend([str(self.noise_owner)] * len(noise_bits))
         path = directory / "owners.txt"
@@ -160,35 +171,15 @@ class Fixture:
         return int(wire_order[::-1], 2)
 
 
-def bernoulli_exp(rng, numerator, denominator):
-    while numerator > denominator:
-        if not bernoulli_exp(rng, 1, 1):
-            return False
-        numerator -= denominator
-    bound = denominator
-    accept = True
-    while rng.randrange(bound) < numerator:
-        accept = not accept
-        bound += denominator
-    return accept
-
-
 def gaussian_noise(rng, clients, bit_width):
     sensitivity = (1 << bit_width) - 1
     target = sensitivity ** 2 * (5 + 14 * (clients - 1).bit_length())
     sigma = math.isqrt((target - 1) // 5) + 1
     while True:
-        magnitude = rng.randrange(sigma)
-        if not bernoulli_exp(rng, magnitude, sigma):
-            continue
-        while bernoulli_exp(rng, 1, 1):
-            magnitude += sigma
-        negative = rng.randrange(2)
-        if negative and magnitude == 0:
-            continue
-        if bernoulli_exp(rng, (magnitude - sigma) ** 2, 2 * sigma ** 2):
-            magnitude = min(magnitude, clients * sensitivity)
-            return -magnitude if negative else magnitude
+        draw = discrete_laplace(rng, sigma)
+        if bernoulli_exp(rng, (abs(draw) - sigma) ** 2, 2 * sigma ** 2):
+            limit = clients * sensitivity
+            return min(limit, max(-limit, draw))
 
 
 def generate(workload, n, d, owner, rng, bit_width=8):
@@ -210,12 +201,13 @@ def generate(workload, n, d, owner, rng, bit_width=8):
         rows = [[rng.randrange(1 << bit_width) for _ in range(width)] for _ in range(n)]
         if workload == "gausssum":
             noise = [gaussian_noise(rng, n, bit_width)]
+        elif workload == "lcb":
+            scale = lcb_scale(n, width, bit_width)
+            word_bits = lcb_word_bits(n, width, bit_width)
+            noise = [signed_word(discrete_laplace(rng, scale), word_bits) for _ in range(n * width)]
         else:
-            count = n * width if workload == "lcb" else 1
-            rate = 1 / math.log(n) if workload == "lcb" else 1.0
             half = 1 << (bit_width - 1)
-            noise = [quantize(rng.choice((-1, 1)) * rng.expovariate(rate), -half, half - 1)
-                     for _ in range(count)]
+            noise = [quantize(rng.choice((-1, 1)) * rng.expovariate(1.0), -half, half - 1)]
     expected = expected_release(workload, rows, noise, bit_width)
     return Fixture(workload, d, owner, rows, noise, expected, bit_width)
 
@@ -254,6 +246,8 @@ def main():
                         if args.reuse and path.exists():
                             saved = Fixture.read(path)
                             parameters = (saved.workload, len(saved.rows), saved.dimension, saved.noise_owner, saved.bit_width)
+                            if saved.legacy_lcb:
+                                raise ValueError(f"{path}: old clipped LCB fixture; generate in a new directory")
                             if parameters != (workload, n, d, args.noise_owner, bit_width):
                                 raise ValueError(f"{path}: existing fixture parameters differ")
                         else:

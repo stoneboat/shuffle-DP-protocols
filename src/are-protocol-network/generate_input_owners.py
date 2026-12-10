@@ -1,5 +1,9 @@
 import argparse
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from discrete_noise import lcb_word_bits
 
 
 def main():
@@ -21,7 +25,7 @@ def main():
             parser.error("The noise owner must be a client ID in every requested run")
 
     args.out.mkdir(parents=True, exist_ok=True)
-    lcb_width = args.k * (args.dimension + args.dimension ** 2)
+    coordinates = args.dimension + args.dimension ** 2
     for n in args.clients:
         max_sum = n * ((1 << args.k) - 1)
         gaussian_noise_width = max(args.noise_bits, max_sum.bit_length() + 1)
@@ -29,12 +33,12 @@ def main():
             "gausssum": (args.k, gaussian_noise_width + 1),
             "select": (args.dimension, args.dimension * args.noise_bits),
             "distinct": (args.k, args.noise_bits),
-            "lcb": (lcb_width, n * lcb_width),
+            "lcb": (args.k * coordinates, lcb_word_bits(n, coordinates, args.k) * coordinates),
         }
         for circuit, (bits_per_client, extra_bits) in layouts.items():
             owners = [str(client) for client in range(n) for _ in range(bits_per_client)]
             if circuit == "lcb":
-                owners *= 2
+                owners.extend(str(client) for client in range(n) for _ in range(extra_bits))
             else:
                 owners.extend([str(args.noise_owner)] * extra_bits)
             path = args.out / f"{circuit}-{n}.txt"

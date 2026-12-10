@@ -27,6 +27,7 @@ struct SetupArgs {
     bool benchmark_fixture = false;
     bool sample_gaussian = false;
     bool sample_noise = false;
+    bool supplied_lcb_noise = false;
     bool circuit_stats = false;
     std::string dump_gates;
     std::string csv_file;
@@ -55,6 +56,7 @@ static SetupArgs parseArgs(int argc, char** argv) {
         else if (arg == "--input-owners") a.input_owners_file = value();
         else if (arg == "--benchmark-fixture") a.benchmark_fixture = true;
         else if (arg == "--sample-gaussian") a.sample_gaussian = true;
+        else if (arg == "--supplied-lcb-noise") a.supplied_lcb_noise = true;
         else if (arg == "--sample-noise") a.sample_noise = true;
         else if (arg == "--circuit-stats") a.circuit_stats = true;
         else if (arg == "--dump-gates") { a.dump_gates = value(); a.circuit_stats = true; }
@@ -66,6 +68,9 @@ static SetupArgs parseArgs(int argc, char** argv) {
     if (!a.circuit_stats && a.out.empty()) throw std::invalid_argument("--out is required");
     if (a.sample_gaussian && a.circuit != "gausssum")
         throw std::invalid_argument("--sample-gaussian requires --circuit gausssum");
+    if (a.supplied_lcb_noise && (a.circuit != "lcb" || a.sample_noise))
+        throw std::invalid_argument("--supplied-lcb-noise selects explicit LCB noise inputs for replay");
+    if (a.circuit == "lcb" && !a.supplied_lcb_noise) a.sample_noise = true;
     if (a.sample_noise && a.circuit != "gausssum") {
         if (!workload_noise::supports(a.circuit))
             throw std::invalid_argument("--sample-noise requires gausssum, select, distinct, distincthist, or lcb");
@@ -109,8 +114,7 @@ static emp::BristolFormat* buildCircuit(const SetupArgs& a) {
     if (a.circuit == "select")
         return buildSelectionCircuit(n_sort, a.D, a.NB);
     if (a.circuit == "lcb") {
-        if (a.K <= 30) return lcb::buildNodeCircuit(lcb::Layout(T, a.D, a.K));
-        return buildLinearContextualCircuit(T, a.D, a.K);
+        return lcb::buildNodeCircuit(lcb::Layout::forRelease(T, a.D, a.K));
     }
     if (a.circuit == "distinct") {
         if (a.distinct_method == "byte_presence") return buildDistinctBytePresence(N, a.NB);
@@ -189,7 +193,7 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
         std::uniform_int_distribution<int> val_dist(0, max_val);
 
         const int total_data_bits = T * D * K;
-        bits.resize(2 * total_data_bits);
+
         for (int t = 0; t < T; t++) {
             for (int dim = 0; dim < D; dim++) {
                 int v = val_dist(rng);
@@ -202,14 +206,11 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
             bits.resize(total_data_bits);
             return bits;
         }
-        const double rate = workload_noise::lcbRate(T);
-        for (int i = 1; i <= T; i++) {
-            for (int dim = 0; dim < D; dim++) {
-                const uint32_t z_u = workload_noise::sampleLaplace(rng, K, rate);
-                int base = total_data_bits + ((i - 1) * D + dim) * K;
-                for (int b = 0; b < K; b++)
-                    bits[base + b] = (z_u >> b) & 1;
-            }
+        const auto layout = lcb::Layout::forRelease(T, d, K);
+        for (int i = 0; i < layout.values; ++i) {
+            const uint64_t draw = discrete_noise::laplaceWord(layout.sensitivity());
+            for (int b = 0; b < layout.noise_width; ++b)
+                bits[total_data_bits + i * layout.noise_width + b] = (draw >> b) & 1;
         }
         return bits;
     }
@@ -257,17 +258,28 @@ static void writeGaussianSetup(const SetupArgs& args, const std::vector<int>& ow
 }
 
 static workload_noise::InputConfig makeNoiseConfig(const SetupArgs& args, const std::vector<int>& owners) {
-    const int width = args.circuit == "lcb" ? args.K : args.NB;
+    int width = args.NB;
     const int noise_end = static_cast<int>(owners.size()) - (args.circuit == "distincthist");
     int first_wire = noise_end - width;
     if (args.circuit == "select") first_wire = noise_end - args.D * width;
     if (args.circuit == "lcb") {
-        first_wire = noise_end / 2;
-        for (int w = first_wire; w < noise_end; w += width)
-            if (!std::all_of(owners.begin() + w, owners.begin() + w + width,
-                             [&](int owner) { return owner == owners[w]; }))
-                throw std::invalid_argument("Each sampled LCB noise word must have one owner");
-        return {args.circuit, -1, first_wire, width, args.T > 0 ? args.T : args.num_clients};
+        const auto layout = lcb::Layout::forRelease(args.T > 0 ? args.T : args.num_clients, args.D, args.K);
+        width = layout.noise_width;
+        first_wire = layout.dataBits();
+        if (layout.rounds > args.num_clients)
+            throw std::invalid_argument("Private LCB requires a different data holder for each round");
+        std::vector<bool> used(args.num_clients);
+        for (int t = 0; t < layout.rounds; ++t) {
+            const int data = t * layout.coordinates * layout.width;
+            const int noise = first_wire + t * layout.coordinates * width;
+            const int holder = owners.at(data);
+            auto same = [holder](int id) { return id == holder; };
+            if (used[holder] || !std::all_of(owners.begin() + data, owners.begin() + data + layout.coordinates * layout.width, same)
+                || !std::all_of(owners.begin() + noise, owners.begin() + noise + layout.coordinates * width, same))
+                throw std::invalid_argument("Each LCB round needs one distinct holder for its data and noise");
+            used[holder] = true;
+        }
+        return {args.circuit, -1, first_wire, width, layout.rounds, layout.sensitivity()};
     }
     const int owner = owners.at(first_wire);
     if (!std::all_of(owners.begin() + first_wire, owners.begin() + noise_end,
@@ -300,14 +312,15 @@ static void writeSetup(const SetupArgs& args, emp::BristolFormat* circuit,
     }
     if (args.circuit == "lcb" && args.K <= 30) {
         std::ofstream file(public_dir / "lcb-nodes.txt");
-        file << (args.T > 0 ? args.T : args.num_clients) << ' ' << args.D << ' ' << args.K << '\n';
+        const auto layout = lcb::Layout::forRelease(args.T > 0 ? args.T : args.num_clients, args.D, args.K);
+        file << layout.rounds << ' ' << layout.dimension << ' ' << layout.width << ' ' << layout.noise_width << '\n';
         file.close();
         if (!file) throw std::runtime_error("Cannot write LCB node setup");
     }
     if (noise) {
         std::ofstream file(public_dir / "noise.txt");
         file << noise->circuit << ' ' << noise->owner << ' ' << noise->first_wire << ' '
-             << noise->width << ' ' << noise->rounds << '\n';
+             << noise->width << ' ' << noise->rounds << ' ' << noise->scale << '\n';
         file.close();
         if (!file) throw std::runtime_error("Cannot write client noise setup");
     }

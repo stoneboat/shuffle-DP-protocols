@@ -64,7 +64,28 @@ static void check(int rounds, int dimension, int width) {
     }
 }
 
+static void checkRing(const lcb::Layout& layout) {
+    if (layout.sensitivity() != 3 * 2 * 255) throw std::runtime_error("Incorrect replacement sensitivity");
+    std::unique_ptr<emp::BristolFormat> circuit(lcb::buildNodeCircuit(layout));
+    const std::vector<int64_t> draws = {140, -150, INT64_MAX, INT64_MIN, 300, -1000, -9000, 127, INT64_MIN, INT64_MAX};
+    const int bits = layout.noise_width;
+    std::string data, noise, expected;
+    for (int i = 0; i < layout.values; ++i) {
+        lcb::appendBits(data, 255, layout.width);
+        lcb::appendBits(noise, draws[i], bits);
+        const int t = 1 + i / layout.coordinates;
+        uint64_t prefix = t * 255;
+        for (int node = t; node; node &= node - 1)
+            prefix += uint64_t(draws[(node - 1) * layout.coordinates + i % layout.coordinates]);
+        lcb::appendBits(expected, prefix, bits);
+    }
+    if (lcb::prefixesFromNodes(layout, evaluate(*circuit, data + noise)) != expected)
+        throw std::runtime_error("64-bit noisy Fenwick nodes disagree with prefix reference");
+}
+
 int main() {
+    checkRing(lcb::Layout(5, 1, 8, 64));
+    checkRing(lcb::Layout::forRelease(5, 1, 8));
     for (int rounds : {1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 1024})
         for (int width : {1, 2, 8, 30})
             check(rounds, 2, width);

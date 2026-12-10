@@ -14,7 +14,9 @@ import sys
 import tempfile
 import time
 
-WORD_BITS = 64
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from discrete_noise import WORD_BITS, discrete_laplace, lcb_scale
+
 RING_MASK = (1 << WORD_BITS) - 1
 CLIENT_ID = struct.Struct("!I")
 TIMEOUT = 60
@@ -91,17 +93,17 @@ def receive(endpoint, output, clients, width):
             stream.write(" ".join(map(str, row)) + "\n")
 
 
-def _serial_holders(command, endpoints, rows):
+def _serial_holders(command, endpoints, rows, sender_options):
     metrics = []
     for client_id, row in enumerate(rows):
-        process = subprocess.run(command + ["submit", str(client_id), *endpoints],
+        process = subprocess.run(command + ["submit", str(client_id), *endpoints, *sender_options],
                                  input=json.dumps(row), stdout=subprocess.PIPE,
                                  text=True, check=True, timeout=TIMEOUT)
         metrics.append(json.loads(process.stdout))
     return metrics
 
 
-def _ready_holders(command, endpoints, rows):
+def _ready_holders(command, endpoints, rows, sender_options):
     # A single parent's close broadcasts EOF to every blocked holder. Only the
     # harness transfers ready/release signals, outside the MPC channels.
     with ExitStack() as stack:
@@ -114,7 +116,7 @@ def _ready_holders(command, endpoints, rows):
         holders = []
         try:
             for client_id, row in enumerate(rows):
-                args = ["submit", str(client_id), *endpoints, "--harness-fds",
+                args = ["submit", str(client_id), *endpoints, *sender_options, "--harness-fds",
                         str(signal.fileno()), str(gate.fileno())]
                 proc = subprocess.Popen(command + args, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, text=True,
@@ -153,10 +155,14 @@ def _ready_holders(command, endpoints, rows):
                 proc.stdout.close()
 
 
-def _stage(rows, run_dir, run_holders):
+def _stage(rows, run_dir, run_holders, lcb_data_bits):
     if not rows or any(not row for row in rows):
         raise ValueError("expected a nonempty row for each client")
+    sender_options = []
     widths = [len(row) for row in rows]
+    if lcb_data_bits is not None:
+        sender_options = ["--lcb-noise", str(len(rows)), str(lcb_data_bits)]
+        widths = [2 * width for width in widths]
     width_arg = str(widths[0]) if len(set(widths)) == 1 else ",".join(map(str, widths))
     root = Path(run_dir).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -180,7 +186,7 @@ def _stage(rows, run_dir, run_holders):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("timed out waiting for input receivers")
                 time.sleep(0.005)
-            result = run_holders(command, endpoints, rows)
+            result = run_holders(command, endpoints, rows, sender_options)
             for proc in receivers:
                 if proc.wait(timeout=TIMEOUT) != 0:
                     raise RuntimeError("input receiver failed")
@@ -192,18 +198,18 @@ def _stage(rows, run_dir, run_holders):
     return result
 
 
-def stage_inputs(rows, run_dir):
+def stage_inputs(rows, run_dir, *, lcb_data_bits=None):
     """Return per-client records after serially launching each isolated holder."""
-    return _stage(rows, run_dir, _serial_holders)
+    return _stage(rows, run_dir, _serial_holders, lcb_data_bits)
 
 
-def stage_ready_inputs(rows, run_dir):
+def stage_ready_inputs(rows, run_dir, *, lcb_data_bits=None):
     """Return (per-client records, time.perf_counter() at concurrent release).
 
     All processes exit before return. Each VM reads its own staged input at
     run_dir/party-{party}/Input-P{party}-0. Use fresh party directories.
     """
-    return _stage(rows, run_dir, _ready_holders)
+    return _stage(rows, run_dir, _ready_holders, lcb_data_bits)
 
 
 def main():
@@ -212,6 +218,8 @@ def main():
     sender = actions.add_parser("submit", help="read one client's integer row as JSON on stdin")
     sender.add_argument("client_id", type=int)
     sender.add_argument("endpoints", nargs=2)
+    sender.add_argument("--lcb-noise", type=int, nargs=2, metavar=("ROUNDS", "DATA_BITS"),
+                        help="sample this round's discrete Fenwick noise privately before sharing")
     sender.add_argument("--harness-fds", type=int, nargs=2, help=argparse.SUPPRESS)
     collector = actions.add_parser("receive", help="stage one server's MP-SPDZ input file")
     collector.add_argument("endpoint")
@@ -222,6 +230,13 @@ def main():
     os.umask(0o077)
     if args.action == "submit":
         row = json.load(sys.stdin)
+        if args.lcb_noise:
+            rounds, data_bits = args.lcb_noise
+            scale = lcb_scale(rounds, len(row), data_bits)
+            if not 0 <= args.client_id < rounds or any(type(x) is not int or not 0 <= x < 1 << data_bits for x in row):
+                raise ValueError("invalid LCB client or unsigned data")
+            rng = secrets.SystemRandom()
+            row += [discrete_laplace(rng, scale) for _ in range(len(row))]
         if args.harness_fds:
             signal_fd, gate_fd = args.harness_fds
             os.write(signal_fd, b"R")

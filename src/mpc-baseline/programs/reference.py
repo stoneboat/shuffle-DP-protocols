@@ -1,5 +1,12 @@
 """Independent plaintext oracles and public inputs for MPC preflight experiments."""
 
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from discrete_noise import lcb_word_bits
+
+
 SELECTION_OFFSETS = (128, 130, 130, 127)
 DISTINCT_OFFSET = -2
 
@@ -28,7 +35,7 @@ def gaussian_sum(values, noise, bit_width):
     return min(limit, max(0, sum(values) + noise))
 
 
-def noisy_prefixes(data, node_noise):
+def noisy_prefixes(data, node_noise, word_bits=64):
     """Return signed prefixes in round order, with each Fenwick cover added once."""
     dimensions = len(data[0])
     totals = [0] * dimensions
@@ -40,7 +47,8 @@ def noisy_prefixes(data, node_noise):
         while node:
             covered = [a + b for a, b in zip(covered, node_noise[node - 1])]
             node -= node & -node
-        result.extend(covered)
+        half = 1 << (word_bits - 1)
+        result.extend((value + half) % (2 * half) - half for value in covered)
     return result
 
 
@@ -94,21 +102,21 @@ def fixture(workload, n, d=0, case="benchmark", *, bit_width=8, noise_owner=0):
     if workload == "lcb":
         dimensions = d + d * d
         max_value = (1 << bit_width) - 1
-        half_range = 1 << (bit_width - 1)
-        if case == "benchmark":
+        if case in ("benchmark", "private"):
             data = [[(17 * t + 3 * j + 1) & max_value for j in range(dimensions)]
                     for t in range(n)]
-            pattern = (-2, 1, 0, 3, -1)
-            node_noise = [[min(half_range - 1, max(-half_range, pattern[(t+j) % len(pattern)]))
+            if case == "private":
+                return data, None
+            pattern = (-140, 300, 0, 3, -1)
+            node_noise = [[pattern[(t+j) % len(pattern)]
                            for j in range(dimensions)] for t in range(n)]
         elif case == "negative":
             data = [[0] * dimensions for _ in range(n)]
             node_noise = [[-1] * dimensions for _ in range(n)]
         else:
             raise ValueError(f"invalid LCB fixture: {case}")
-        rows = [row.copy() for row in data]
-        rows[noise_owner].extend(value for row in node_noise for value in row)
-        return rows, noisy_prefixes(data, node_noise)
+        rows = [row + noise for row, noise in zip(data, node_noise)]
+        return rows, noisy_prefixes(data, node_noise, lcb_word_bits(n, dimensions, bit_width))
     raise ValueError(f"unknown workload: {workload}")
 
 
@@ -126,6 +134,6 @@ if __name__ == "__main__":
     gaussian_rows, gaussian_answer = fixture("gausssum", 4, bit_width=2, noise_owner=1)
     assert gaussian_rows == [[1], [2, -1], [3], [0]] and gaussian_answer == 5
     lcb_rows, lcb_answer = fixture("lcb", 3, 1, "negative", bit_width=1, noise_owner=1)
-    assert lcb_rows == [[0, 0], [0, 0, -1, -1, -1, -1, -1, -1], [0, 0]]
+    assert lcb_rows == [[0, 0, -1, -1]] * 3
     assert lcb_answer == [-1, -1, -1, -1, -2, -2]
     print("Plaintext fixture checks passed")

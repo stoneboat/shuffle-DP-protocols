@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net_serialize.h"
+#include "discrete_noise.h"
 #include <cmath>
 #include <limits>
 #include <random>
@@ -13,6 +14,7 @@ struct InputConfig {
     int first_wire;
     int width;
     int rounds;
+    uint64_t scale = 0;
 };
 
 inline bool supports(const std::string& circuit) {
@@ -62,14 +64,21 @@ inline bool supplyInput(const std::filesystem::path& public_setup, const Partiti
     if (!(file >> config.circuit >> config.owner >> config.first_wire >> config.width >> config.rounds)
         || !supports(config.circuit) || config.owner >= pi.num_clients
         || (config.owner < 0 && !(config.circuit == "lcb" && config.owner == -1))
-        || !supportedWidth(config.width) || config.rounds < 1)
+        || config.width < 1 || config.width > 64 || config.rounds < 1)
         throw std::runtime_error("Invalid client noise setup");
+
+    file >> std::ws;
+    const bool discrete_lcb = config.circuit == "lcb" && !file.eof();
+    if (discrete_lcb && (!(file >> config.scale) || !config.scale || config.owner != -1))
+        throw std::runtime_error("Invalid discrete LCB scale or ownership");
+    if (!discrete_lcb && !supportedWidth(config.width))
+        throw std::runtime_error("Invalid noise width");
 
     const bool has_constant = config.circuit == "distincthist";
     const int noise_end = pi.total_inputs - has_constant;
     const bool local_nodes = config.circuit == "lcb" && config.owner == -1;
     if (config.first_wire < 1 || config.first_wire >= noise_end
-        || (local_nodes && pi.total_inputs - config.first_wire != config.first_wire))
+        || (local_nodes && !discrete_lcb && pi.total_inputs - config.first_wire != config.first_wire))
         throw std::runtime_error("Client noise does not fit the circuit's input wires");
 
     const auto first = std::lower_bound(pi.owned_inputs.begin(), pi.owned_inputs.end(), config.first_wire);
@@ -87,10 +96,13 @@ inline bool supplyInput(const std::filesystem::path& public_setup, const Partiti
     if (sample_bits) {
         PrivateRandom rng;
         const bool selection = config.circuit == "select";
-        const double rate = config.circuit == "lcb" ? lcbRate(config.rounds) : 1.0;
+        // Three-field node layouts from saved runs use the historical rounded sampler.
+        const double rate = config.circuit == "lcb" && !discrete_lcb ? lcbRate(config.rounds) : 1.0;
         for (int bit_offset = 0; bit_offset < sample_bits; bit_offset += config.width) {
-            const uint32_t value = selection ? sampleGumbel(rng, config.width)
-                                             : sampleLaplace(rng, config.width, rate);
+            uint64_t value;
+            if (discrete_lcb) value = discrete_noise::laplaceWord(config.scale);
+            else if (selection) value = sampleGumbel(rng, config.width);
+            else value = sampleLaplace(rng, config.width, rate);
             for (int bit = 0; bit < config.width; ++bit)
                 bits.push_back('0' + ((value >> bit) & 1));
         }

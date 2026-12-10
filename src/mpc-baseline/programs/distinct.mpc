@@ -1,13 +1,53 @@
-# Compile with ./compile.py -R 64 /path/to/distinct.mpc N [NOISE_OWNER]
+# Compile with ./compile.py -R 64 /path/to/distinct.mpc N [NOISE_OWNER_OR_FIXED [METHOD]]
 from Compiler.library import print_ln, start_timer, stop_timer
 from Compiler.types import regint, sint
 
-clients, *owners = map(int, program.args[1:])
-noise_owner = owners[0] if owners else None
-if clients < 1:
-    raise ValueError("distinct requires N >= 1")
-if len(owners) > 1 or (noise_owner is not None and not 0 <= noise_owner < clients):
-    raise ValueError("expected at most one existing noise owner")
+clients = int(program.args[1])
+noise_owner = int(program.args[2]) if len(program.args) > 2 and program.args[2] != "fixed" else -1
+method = program.args[3] if len(program.args) > 3 else "bitonic_sort"
+if clients < 1 or not -1 <= noise_owner < clients or method not in ("bitonic_sort", "byte_presence"):
+    raise ValueError("invalid distinct parameters")
+
+
+def bitonic_count(values):
+    # Padding with an existing byte preserves the distinct count.
+    size = 1 << (len(values) - 1).bit_length()
+    ordered = values + [values[-1]] * (size - len(values))
+    span = 2
+    while span <= size:
+        stride = span // 2
+        while stride:
+            for i in range(size):
+                j = i ^ stride
+                if j <= i:
+                    continue
+                a, b = ordered[i], ordered[j]
+                swap = a.greater_than(b, bit_length=9) if (i & span) == 0 else b.greater_than(a, bit_length=9)
+                delta = swap * (b - a)
+                ordered[i], ordered[j] = a + delta, b - delta
+            stride //= 2
+        span *= 2
+    return sint(1) + sum(ordered[i].not_equal(ordered[i - 1], bit_length=8) for i in range(1, size))
+
+
+def byte_presence_count(values):
+    # Each vector lane is a public byte. Expand eight secret bits into 256
+    # indicators, then OR the clients' indicator vectors in a balanced tree.
+    presence = []
+    for value in values:
+        low, *remaining = value.bit_decompose(8)
+        indicators = sint.concat([1 - low, low])
+        for bit in remaining:
+            high = indicators * bit.expand_to_vector(indicators.size)
+            indicators = sint.concat([indicators - high, high])
+        presence.append(indicators)
+    while len(presence) > 1:
+        paired = [a + b - a * b for a, b in zip(presence[::2], presence[1::2])]
+        if len(presence) % 2:
+            paired.append(presence[-1])
+        presence = paired
+    return sum(presence[0][i] for i in range(256))
+
 
 start_timer(2)
 values = []
@@ -16,18 +56,7 @@ for i in range(clients):
     values.append(sint.get_input_from(0) + sint.get_input_from(1))
     if i == noise_owner:
         offset = sint.get_input_from(0) + sint.get_input_from(1)
-# An element contributes one exactly when it differs from every earlier
-# element. Eight low difference bits suffice for equality of honest uint8
-# inputs. A balanced product reduces the number of dependent multiplications.
-count = sint(1)
-for i in range(1, clients):
-    different = [values[i].not_equal(values[j], bit_length=8) for j in range(i)]
-    while len(different) > 1:
-        pairs = [different[j] * different[j + 1] for j in range(0, len(different) - 1, 2)]
-        if len(different) % 2:
-            pairs.append(different[-1])
-        different = pairs
-    count += different[0]
+count = bitonic_count(values) if method == "bitonic_sort" else byte_presence_count(values)
 noisy_count = count + offset
 stop_timer(2)
 
