@@ -10,7 +10,7 @@ import sys
 NETWORK = Path(__file__).resolve().parent
 ROOT = NETWORK.parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from comparison_fixtures import fixture_path
+from fixtures.comparison import LCB_FORMAT, fixture_path
 
 
 SIZES = (8, 16, 32, 64, 128, 256, 512, 1024)
@@ -40,11 +40,13 @@ def main():
     if args.account:
         allocation.extend(["--account", args.account])
     env = dict(os.environ, SHARES="184", OMP_NUM_THREADS="1", ARE_TIMEOUT_SECONDS=str(48 * 3600))
+    current_fixtures = {fixture_path(fixtures, work, n, d, 1).name
+                        for n in SIZES for work, d, _ in WORKLOADS}
     with jobs.open("a+", newline="") as ledger:
         fcntl.flock(ledger, fcntl.LOCK_EX)
         ledger.seek(0)
         submitted = {row["case"] for row in csv.DictReader(ledger, delimiter="\t")
-                     if not row["case"].startswith("lcb-n")}
+                     if row["fixture"] in current_fixtures}
         writer = csv.writer(ledger, delimiter="\t", lineterminator="\n")
         if ledger.tell() == 0:
             writer.writerow(("case", "clients", "fixture", "partition", "memory_GiB", "job_id"))
@@ -64,7 +66,7 @@ def main():
                 port += 2 * n + 1
                 case = "-".join((workload, *method, f"n{n}"))
                 if workload == "lcb":
-                    case = f"lcb-discrete-n{n}"
+                    case = f"{LCB_FORMAT}-n{n}"
                 if case in submitted:
                     continue
                 if slots == 0:

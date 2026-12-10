@@ -4,7 +4,8 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from discrete_noise import lcb_word_bits
+from fixtures.comparison import gaussian_sum, noisy_prefixes
+from fixtures.noise import lcb_word_bits
 
 
 SELECTION_OFFSETS = (128, 130, 130, 127)
@@ -28,28 +29,6 @@ def distinct(rows):
     if not rows or any(len(row) != 1 or not 0 <= row[0] <= 255 for row in rows):
         raise ValueError("expected one unsigned byte per client")
     return len({row[0] for row in rows}) + DISTINCT_OFFSET
-
-
-def gaussian_sum(values, noise, bit_width):
-    limit = len(values) * ((1 << bit_width) - 1)
-    return min(limit, max(0, sum(values) + noise))
-
-
-def noisy_prefixes(data, node_noise, word_bits=64):
-    """Return signed prefixes in round order, with each Fenwick cover added once."""
-    dimensions = len(data[0])
-    totals = [0] * dimensions
-    result = []
-    for t, row in enumerate(data, 1):
-        totals = [a + b for a, b in zip(totals, row)]
-        covered = totals.copy()
-        node = t
-        while node:
-            covered = [a + b for a, b in zip(covered, node_noise[node - 1])]
-            node -= node & -node
-        half = 1 << (word_bits - 1)
-        result.extend((value + half) % (2 * half) - half for value in covered)
-    return result
 
 
 def fixture(workload, n, d=0, case="benchmark", *, bit_width=8, noise_owner=0):

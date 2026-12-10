@@ -1,8 +1,7 @@
 #include "net_serialize.h"
 #include "lcb_increments.h"
 #include "gc_protocol.h"
-#include "gaussian_noise.h"
-#include "workload_noise.h"
+#include "client_noise.h"
 #include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
 #include <cstring>
@@ -114,8 +113,7 @@ int main(int argc, char** argv) try {
     const auto pi = readPartition(args.setup, c);
     if (args.base_port < 1 || args.base_port > 65535 || pi.num_clients > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
-    if (!workload_noise::supplyInput(args.setup, pi, args.input_bits))
-        gaussian_noise::supplyInput(args.setup, pi, args.input_bits);
+    client_noise::supplyInput(args.setup, pi, args.input_bits);
     const auto increments = lcb::readLayout(args.setup / "lcb-increments.txt");
     const bool encodes_noise = increments && std::binary_search(pi.owned_inputs.begin(), pi.owned_inputs.end(),
                                                                  increments->dataBits());

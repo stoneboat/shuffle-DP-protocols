@@ -52,7 +52,9 @@ struct Layout {
     static Layout forRelease(int rounds, int dimension, int width) {
         const Layout shape(rounds, dimension, width);
         const auto scale = shape.sensitivity();
-        const auto tail = 2 * __uint128_t(scale) * (41 + bitLength(shape.values) + bitLength(rounds));
+        // ln(2) < 7/10 and ln(4/3) < 3/10 in the 2^-40 prefix wrap bound.
+        const int exponent = 7 * (41 + bitLength(shape.values)) + 3 * bitLength(rounds);
+        const auto tail = (2 * __uint128_t(scale) * exponent + 9) / 10;
         auto limit = uint64_t(rounds) * ((uint64_t(1) << width) - 1) + tail;
         int bits = 1;
         for (; limit; limit >>= 1) ++bits;

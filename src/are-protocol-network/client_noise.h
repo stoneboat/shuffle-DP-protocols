@@ -1,12 +1,10 @@
 #pragma once
 
 #include "net_serialize.h"
-#include "discrete_noise.h"
-#include <cmath>
+#include "../are-protocol/noise.h"
 #include <limits>
-#include <random>
 
-namespace workload_noise {
+namespace client_noise {
 
 struct InputConfig {
     std::string circuit;
@@ -35,29 +33,42 @@ struct PrivateRandom {
     }
 };
 
-// The existing workload circuits consume noise rounded and clamped to their wire widths.
-template<typename Random>
-int sampleGumbel(Random& rng, int width) {
-    std::uniform_real_distribution<double> u01(1e-12, 1.0);
-    const double noise = -2.0 * std::log(-std::log(u01(rng)));  // scale 2 at epsilon = 1
-    const int bias = 1 << (width - 1);
-    return static_cast<int>(std::clamp(std::round(noise + bias), 0.0, double((1 << width) - 1)));
-}
-
-template<typename Random>
-int sampleLaplace(Random& rng, int width, double rate) {
-    std::exponential_distribution<double> magnitude(rate);
-    std::uniform_int_distribution<int> sign(0, 1);
-    const double noise = (sign(rng) ? 1.0 : -1.0) * magnitude(rng);
-    const int half_range = 1 << (width - 1);
-    return static_cast<int>(std::clamp(std::round(noise), double(-half_range), double(half_range - 1)));
+inline void supplyGaussianInput(const std::filesystem::path& public_setup, const PartitionInfo& pi, std::string& bits) {
+    const auto path = public_setup / "gaussian.txt";
+    if (!std::filesystem::exists(path)) return;
+    std::ifstream file(path);
+    int owner, first_noise_wire;
+    int64_t limit;
+    uint64_t sigma;
+    if (!(file >> owner >> first_noise_wire >> limit >> sigma) ||
+        owner < 0 || owner >= pi.num_clients || first_noise_wire < 1 || limit < 1 || sigma == 0)
+        throw std::runtime_error("Invalid Gaussian setup");
+    const int constant_wire = pi.total_inputs - 1;
+    const int noise_width = constant_wire - first_noise_wire;
+    if (noise_width < 2 || noise_width > 62 || limit >= (int64_t(1) << (noise_width - 1)))
+        throw std::runtime_error("Gaussian noise does not fit the circuit's input wires");
+    const auto first_noise = std::lower_bound(pi.owned_inputs.begin(), pi.owned_inputs.end(), first_noise_wire);
+    const auto constant = std::lower_bound(first_noise, pi.owned_inputs.end(), constant_wire);
+    const int owned_noise = int(constant - first_noise);
+    if (bits.size() != size_t(first_noise - pi.owned_inputs.begin()) ||
+        bits.find_first_not_of("01") != std::string::npos ||
+        owned_noise != (pi.client_id == owner ? noise_width : 0))
+        throw std::invalid_argument("Gaussian input must supply exactly the client's data bits");
+    if (pi.client_id == owner) {
+        const auto draw = uint64_t(noise::discreteGaussian(sigma, limit));
+        for (int i = 0; i < noise_width; ++i) bits.push_back('0' + ((draw >> i) & 1));
+    }
+    if (constant != pi.owned_inputs.end()) bits.push_back('1');
 }
 
 inline double lcbRate(int rounds) { return 1.0 / std::log(double(std::max(rounds, 2))); }
 
-inline bool supplyInput(const std::filesystem::path& public_setup, const PartitionInfo& pi, std::string& bits) {
+inline void supplyInput(const std::filesystem::path& public_setup, const PartitionInfo& pi, std::string& bits) {
     const auto path = public_setup / "noise.txt";
-    if (!std::filesystem::exists(path)) return false;
+    if (!std::filesystem::exists(path)) {
+        supplyGaussianInput(public_setup, pi, bits);
+        return;
+    }
 
     std::ifstream file(path);
     InputConfig config{};
@@ -100,15 +111,14 @@ inline bool supplyInput(const std::filesystem::path& public_setup, const Partiti
         const double rate = config.circuit == "lcb" && !discrete_lcb ? lcbRate(config.rounds) : 1.0;
         for (int bit_offset = 0; bit_offset < sample_bits; bit_offset += config.width) {
             uint64_t value;
-            if (discrete_lcb) value = discrete_noise::laplaceWord(config.scale);
-            else if (selection) value = sampleGumbel(rng, config.width);
-            else value = sampleLaplace(rng, config.width, rate);
+            if (discrete_lcb) value = noise::discreteLaplaceWord(config.scale);
+            else if (selection) value = noise::biasedGumbel(rng, config.width);
+            else value = noise::roundedLaplace(rng, config.width, rate);
             for (int bit = 0; bit < config.width; ++bit)
                 bits.push_back('0' + ((value >> bit) & 1));
         }
     }
     if (has_constant && end != pi.owned_inputs.end()) bits.push_back('1');
-    return true;
 }
 
-} // namespace workload_noise
+} // namespace client_noise

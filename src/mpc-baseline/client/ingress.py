@@ -15,7 +15,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from discrete_noise import WORD_BITS, discrete_laplace, lcb_scale
+from fixtures.noise import WORD_BITS, discrete_laplace, lcb_scale
 
 RING_MASK = (1 << WORD_BITS) - 1
 CLIENT_ID = struct.Struct("!I")

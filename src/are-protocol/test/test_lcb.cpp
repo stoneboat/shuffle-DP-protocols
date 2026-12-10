@@ -84,6 +84,8 @@ static void checkRing(const lcb::Layout& layout) {
 }
 
 int main() {
+    if (lcb::Layout::forRelease(1024, 2, 8).prefix_width != 22)
+        throw std::runtime_error("Expected 22-bit prefixes for the comparison grid");
     checkRing(lcb::Layout(5, 1, 8, 64));
     checkRing(lcb::Layout::forRelease(5, 1, 8));
     for (int rounds : {1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 1024})

@@ -1,4 +1,7 @@
-"""Integer noise for the ARE and MPC workloads (epsilon = 1)."""
+"""Workload noise for shared fixtures and live MPC holders (epsilon = 1)."""
+
+import math
+
 
 WORD_BITS = 64
 
@@ -20,7 +23,9 @@ def lcb_word_bits(rounds, coordinates, data_bits):
     # At epsilon=1, the public range below retains all integer prefixes except
     # with probability < 2^-40. Modulo reduction preserves DP at every width.
     height = rounds.bit_length()
-    tail = 2 * scale * (41 + (rounds * coordinates).bit_length() + height)
+    # ln(2) < 7/10 and ln(4/3) < 3/10 in the prefix tail bound.
+    exponent = 7 * (41 + (rounds * coordinates).bit_length()) + 3 * height
+    tail = (2 * scale * exponent + 9) // 10
     width = 1 + (rounds * ((1 << data_bits) - 1) + tail).bit_length()
     if width > WORD_BITS:
         raise ValueError("LCB release exceeds the 64-bit MPC ring")
@@ -28,6 +33,7 @@ def lcb_word_bits(rounds, coordinates, data_bits):
 
 
 def bernoulli_exp(rng, numerator, denominator):
+    """Return True with probability exp(-numerator / denominator) using integer draws."""
     while numerator > denominator:
         if not bernoulli_exp(rng, 1, 1):
             return False
@@ -55,3 +61,29 @@ def discrete_laplace(rng, scale):
                 continue
             return -magnitude
         return magnitude
+
+
+def discrete_gaussian(rng, clients, bit_width):
+    sensitivity = (1 << bit_width) - 1
+    target = sensitivity ** 2 * (5 + 14 * (clients - 1).bit_length())
+    sigma = math.isqrt((target - 1) // 5) + 1
+    while True:
+        draw = discrete_laplace(rng, sigma)
+        if bernoulli_exp(rng, (abs(draw) - sigma) ** 2, 2 * sigma ** 2):
+            limit = clients * sensitivity
+            return min(limit, max(-limit, draw))
+
+
+def _quantize(value, lower, upper):
+    rounded = math.copysign(math.floor(abs(value) + 0.5), value)
+    return int(min(upper, max(lower, rounded)))
+
+
+def biased_gumbel(rng):
+    u = rng.uniform(1e-12, 1.0)
+    return _quantize(128 - 2 * math.log(-math.log(u)), 0, 255) if u < 1.0 else 255
+
+
+def rounded_laplace(rng, bit_width):
+    half = 1 << (bit_width - 1)
+    return _quantize(rng.choice((-1, 1)) * rng.expovariate(1.0), -half, half - 1)

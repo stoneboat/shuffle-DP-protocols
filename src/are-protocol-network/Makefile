@@ -50,13 +50,13 @@ all: $(BIN_TARGETS)
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/setup: setup.cpp discrete_noise.h gaussian_noise.h workload_noise.h $(HEADERS) $(SHUFFLER_HEADERS) | $(BIN_DIR)
+$(BIN_DIR)/setup: setup.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHUFFLER_HEADERS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/evaluator: evaluator.cpp $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/client: client.cpp discrete_noise.h gaussian_noise.h workload_noise.h $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
+$(BIN_DIR)/client: client.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/relay: $(SHUFFLER_DIR)/integration/relay.cpp $(SHUFFLER_HEADERS) | $(BIN_DIR)

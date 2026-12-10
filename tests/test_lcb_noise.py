@@ -1,10 +1,13 @@
+import math
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from comparison_fixtures import Fixture, expected_release
-from discrete_noise import discrete_laplace, lcb_scale, lcb_word_bits, signed_word
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from fixtures.comparison import Fixture, expected_release
+from fixtures.noise import discrete_laplace, lcb_scale, lcb_word_bits, signed_word
 
 
 class LcbNoiseTest(unittest.TestCase):
@@ -19,7 +22,33 @@ class LcbNoiseTest(unittest.TestCase):
             affected = [sum(i - (i & -i) < t <= i for i in range(1, rounds + 1))
                         for t in range(1, rounds + 1)]
             self.assertEqual(lcb_scale(rounds, 6, 8), max(affected) * 6 * 255)
-        self.assertEqual(lcb_word_bits(1024, 6, 8), 23)
+        self.assertEqual(lcb_word_bits(1024, 6, 8), 22)
+
+    def test_width_covers_the_prefix_wrap_bound(self):
+        for rounds in (2, 3, 31, 32, 1024, 1025):
+            for coordinates in (2, 6, 20):
+                for data_bits in (1, 8, 30):
+                    scale = lcb_scale(rounds, coordinates, data_bits)
+                    bits = lcb_word_bits(rounds, coordinates, data_bits)
+                    margin = (1 << (bits - 1)) - rounds * ((1 << data_bits) - 1)
+                    log_prob = (math.log(2 * rounds * coordinates)
+                                + rounds.bit_length() * math.log(4 / 3) - margin / (2 * scale))
+                    self.assertLess(log_prob, -40 * math.log(2))
+
+    def test_saved_fixture_keeps_its_release_width(self):
+        # The first value fits the old 18-bit release but would wrap at 17 bits.
+        saved = "lcb-discrete-v2\nlcb 2 1 0 8 70000 0 0 0\n70000 0 0 0\n0 0\n0 0\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "old.txt"
+            path.write_text(saved)
+            fixture = Fixture.read(path)
+            self.assertEqual(fixture.lcb_bits, 18)
+            self.assertEqual(fixture.expected[0], 70000)
+            owners = fixture.write_are_inputs(path.parent)
+            self.assertEqual(len(owners.read_text().split()), 4 * (8 + 18))
+            new_path = path.parent / "new.txt"
+            fixture.write(new_path)
+            self.assertEqual(Fixture.read(new_path), fixture)
 
     def test_fixture_wires_and_signed_wrap(self):
         rows = [[255, 0], [255, 0], [0, 0]]

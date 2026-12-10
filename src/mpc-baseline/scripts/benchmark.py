@@ -16,10 +16,10 @@ import time
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(PACKAGE / "client"), str(PACKAGE / "programs"), str(PACKAGE.parents[1] / "scripts")]
-from comparison_fixtures import Fixture, WORKLOADS, fixture_path
+from fixtures.comparison import FORMAT, PREVIOUS_LCB_FORMAT, Fixture, WORKLOADS, fixture_path
+from fixtures.noise import lcb_scale, lcb_word_bits
 from ingress import stage_inputs, stage_ready_inputs
 from reference import fixture
-from discrete_noise import lcb_scale, lcb_word_bits
 
 NUMBER = r"[+\-]?(?:\d*\.)?\d+(?:[Ee][+\-]?\d+)?"
 PHASE = (rf"({NUMBER}) seconds"
@@ -53,14 +53,14 @@ def parse_server(log):
 
 
 def compile_program(framework, workspace, workload, n, d, *, bit_width=8, noise_bits=8,
-                    noise_owner=None, distinct_method="bitonic_sort"):
+                    noise_owner=None, distinct_method="bitonic_sort", lcb_bits=None):
     parameters = [n]
     if workload == "selection":
         parameters.append(d)
     elif workload == "gausssum":
         parameters.extend([bit_width, noise_bits])
     elif workload == "lcb":
-        parameters.extend([d, bit_width, lcb_word_bits(n, d + d * d, bit_width)])
+        parameters.extend([d, bit_width, lcb_bits or lcb_word_bits(n, d + d * d, bit_width)])
     if workload == "gausssum" and noise_owner is None:
         noise_owner = 0
     if workload == "distinct":
@@ -158,12 +158,14 @@ def execute_servers(binary, name, run, hosts, batch_size):
 def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, batch,
               ready_clients=False, *, bit_width=8, noise_bits=8, noise_owner=0, shared_path=None, distinct_method="bitonic_sort"):
     noise_source = ""
+    lcb_bits = None
     local_lcb = workload == "lcb" and shared_path is None and case == "benchmark"
     if shared_path is None:
         rows, expected = fixture(workload, n, d, "private" if local_lcb else case,
                                  bit_width=bit_width, noise_owner=noise_owner)
         if workload == "lcb":
             noise_source = "private" if local_lcb else "fixed_test"
+            lcb_bits = lcb_word_bits(n, d + d * d, bit_width)
         if workload in ("selection", "distinct", "lcb"):
             noise_owner = None
     else:
@@ -175,13 +177,15 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
         rows, expected, noise_owner = shared.rows, shared.expected, shared.noise_owner
         if workload == "lcb":
             noise_source = "legacy_fixture" if shared.legacy_lcb else "supplied"
+            lcb_bits = shared.lcb_bits
             width = d + d * d
             rows = [row + shared.noise[t * width:(t + 1) * width] for t, row in enumerate(rows)]
             noise_owner = None
         else:
             rows[noise_owner] = rows[noise_owner] + shared.noise
     name = compile_program(framework, workspace, workload, n, d, bit_width=bit_width,
-                           noise_bits=noise_bits, noise_owner=noise_owner, distinct_method=distinct_method)
+                           noise_bits=noise_bits, noise_owner=noise_owner, distinct_method=distinct_method,
+                           lcb_bits=lcb_bits)
     with tempfile.TemporaryDirectory(dir=workspace, prefix="trial-") as folder:
         run = Path(folder)
         hosts = prepare_servers(run, workspace, certs)
@@ -201,7 +205,7 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
                     distinct_circuit=distinct_method if workload == "distinct" else "",
                     lcb_noise_ownership="per_round" if workload == "lcb" else "",
                     lcb_noise_source=noise_source,
-                    lcb_noise_bits=lcb_word_bits(n, d + d * d, bit_width) if workload == "lcb" else "",
+                    lcb_noise_bits=lcb_bits or "",
                     lcb_noise_scale=lcb_scale(n, d + d * d, bit_width) if noise_source in ("private", "supplied") else "",
                     case=case, repetition=rep, lcb_dimension=d if workload == "lcb" else "",
                     bit_width=bit_width if workload in ("gausssum", "lcb") else "",
@@ -289,10 +293,12 @@ def main():
         for work, n, d, _, rep in grid:
             path = fixture_path(args.fixture_dir, work, n, d, rep)
             if work == "lcb" and not path.is_file():
-                legacy = fixture_path(args.fixture_dir, work, n, d, rep, legacy_lcb=True)
-                if legacy.is_file():
-                    print(f"Replaying the LCB fixture at its older filename: {legacy}", file=sys.stderr)
-                    path = legacy
+                for version in (PREVIOUS_LCB_FORMAT, FORMAT):
+                    legacy = fixture_path(args.fixture_dir, work, n, d, rep, lcb_format=version)
+                    if legacy.is_file():
+                        print(f"Replaying the LCB fixture at its older filename: {legacy}", file=sys.stderr)
+                        path = legacy
+                        break
             if not path.is_file():
                 parser.error(f"missing shared fixture: {path}")
             shared_paths[work, n, d, rep] = path

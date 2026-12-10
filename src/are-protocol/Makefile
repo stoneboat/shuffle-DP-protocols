@@ -44,7 +44,7 @@ $(BIN_DIR)/permxor_are: test/test_permxor_are.cpp ot/permxor_are.h ot/string_ot_
 $(BIN_DIR)/gc_emp_are: gc_emp_are.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BIN_DIR)/benchmark: benchmark.cpp $(HEADERS) | $(BIN_DIR)
+$(BIN_DIR)/benchmark: benchmark.cpp noise.h $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 clean:

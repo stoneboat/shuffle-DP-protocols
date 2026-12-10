@@ -9,8 +9,8 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from comparison_fixtures import Fixture
-from discrete_noise import lcb_scale
+from fixtures.comparison import Fixture
+from fixtures.noise import lcb_scale
 
 
 def wait_until(condition, children, deadline):
@@ -199,7 +199,7 @@ def main():
                     "--shares", str(args.fixture_shares), "--input-owners", owners,
                 ]
                 if circuit == "lcb":
-                    args.setup_options.append("--supplied-lcb-noise")
+                    args.setup_options.extend(["--supplied-lcb-noise", "--fixture-word-bits", str(fixture.lcb_bits)])
                 if circuit == "distinct" and args.fixture_distinct_method is not None:
                     args.setup_options.extend(["--distinct-method", args.fixture_distinct_method])
                 run(args, fixture)

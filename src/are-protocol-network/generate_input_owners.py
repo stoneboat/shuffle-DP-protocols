@@ -3,7 +3,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from discrete_noise import lcb_word_bits
+from fixtures.noise import lcb_word_bits
 
 
 def main():
