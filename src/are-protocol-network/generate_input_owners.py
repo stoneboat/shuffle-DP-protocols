@@ -7,7 +7,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--clients", type=int, nargs="+", required=True)
     parser.add_argument("--noise-owner", type=int, required=True,
-                        help="Client ID that gets the synthetic noise inputs and the Gaussian constant wire")
+                        help="Noise holder for non-LCB workloads, including the Gaussian constant wire")
     parser.add_argument("--k", type=int, default=8)
     parser.add_argument("--dimension", type=int, default=2)
     parser.add_argument("--noise-bits", type=int, default=8)
@@ -33,7 +33,10 @@ def main():
         }
         for circuit, (bits_per_client, extra_bits) in layouts.items():
             owners = [str(client) for client in range(n) for _ in range(bits_per_client)]
-            owners.extend([str(args.noise_owner)] * extra_bits)
+            if circuit == "lcb":
+                owners *= 2
+            else:
+                owners.extend([str(args.noise_owner)] * extra_bits)
             path = args.out / f"{circuit}-{n}.txt"
             path.write_text(" ".join(owners) + "\n", encoding="ascii")
             print(f"{path}: {len(owners)} wires")

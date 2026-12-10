@@ -1,4 +1,5 @@
 #include "net_serialize.h"
+#include "lcb_increments.h"
 #include "gc_protocol.h"
 #include "gaussian_noise.h"
 #include "workload_noise.h"
@@ -45,7 +46,7 @@ static ClientArgs parseArgs(int argc, char** argv) {
     return a;
 }
 
-static void sendShuffledInputs(secure_shuffler::integration::ClientShareSender& relay, const PartitionInfo& pi,
+static void sendShuffledInputs(emp::NetIO& direct, secure_shuffler::integration::ClientShareSender& relay, const PartitionInfo& pi,
                                const std::string& bits, const std::map<int, emp::block>& labels,
                                emp::block delta, const PublicParams& pp,
                                const std::vector<std::unique_ptr<StringOTARE>>& pool, ClientMetrics& metrics) {
@@ -61,14 +62,14 @@ static void sendShuffledInputs(secure_shuffler::integration::ClientShareSender& 
     };
     std::vector<Contribution> contributions;
     contributions.reserve(pi.garbled_inputs.size() + pi.input_selections.size());
-    for (int wire : pi.garbled_inputs) {
+    for (auto [wire, consumer] : inputContributions(pi)) {
         auto bit = owned_bits.find(wire);
         std::optional<int> selection;
         if (bit != owned_bits.end()) selection = bit->second;
-        contributions.push_back({wire, pi.client_id, selection, {}});
+        if (consumer != pi.client_id && !selection)
+            throw std::runtime_error("Missing owned input for remote garbler");
+        contributions.push_back({wire, consumer, selection, {}});
     }
-    for (auto [wire, consumer] : pi.input_selections)
-        if (consumer != pi.client_id) contributions.push_back({wire, consumer, owned_bits.at(wire), {}});
 
     const int nthreads = (int)pool.size();
     #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
@@ -97,17 +98,14 @@ static void sendShuffledInputs(secure_shuffler::integration::ClientShareSender& 
             }
         }
     }
-    ScopedTimer share_time(metrics.share_time_us);
     for (const auto& contribution : contributions) {
         for (int j = 0; j < 16; ++j) {
             const auto& pair = contribution.encodings[j];
             uint64_t tag = inputOTTag(contribution.consumer, contribution.wire, j, pi.total_inputs);
-            sendEncodingShares<false>(&relay, pair.data(), pair.size(), 0, tag, pi.shares, pp);
+            relay.sendPair(direct, pair[0], pair[1], tag, std::nullopt, pi.shares, pp, metrics);
         }
     }
     metrics.ot_are_bytes += contributions.size() * 16 * 2 * ENCODED_DATA_SIZE;
-    metrics.share_messages += contributions.size() * 16 * pi.shares;
-    metrics.share_bytes += contributions.size() * 16 * pi.shares * INPUT_OT_SHARE_BYTES;
 }
 
 int main(int argc, char** argv) try {
@@ -118,7 +116,11 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
     if (!workload_noise::supplyInput(args.setup, pi, args.input_bits))
         gaussian_noise::supplyInput(args.setup, pi, args.input_bits);
-    if (args.input_bits.size() != pi.owned_inputs.size()
+    const auto increments = lcb::readLayout(args.setup / "lcb-increments.txt");
+    const bool encodes_noise = increments && std::binary_search(pi.owned_inputs.begin(), pi.owned_inputs.end(),
+                                                                 increments->dataBits());
+    const size_t extra_bits = encodes_noise ? increments->inputBits() - 2 * increments->dataBits() : 0;
+    if (args.input_bits.size() + extra_bits != pi.owned_inputs.size()
         || args.input_bits.find_first_not_of("01") != std::string::npos)
         throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
     secure_shuffler::PublicKey key;
@@ -152,6 +154,12 @@ int main(int argc, char** argv) try {
     }
     waitForBenchmarkStart("client-" + std::to_string(c));
 
+    ClientMetrics metrics;
+    if (encodes_noise) {
+        ScopedTimer timer(metrics.input_prepare_us);
+        lcb::encodeNodeNoise(*increments, args.input_bits);
+    }
+
     emp::block delta, mitccrh_seed;
     emp::block seeds[2];
     emp::PRG().random_block(seeds, 2);
@@ -168,8 +176,6 @@ int main(int argc, char** argv) try {
     emp::PRG input_prg;
     for (int wire : pi.garbled_inputs) input_prg.random_block(&W0_wire[wire], 1);
 
-    // Metrics
-    ClientMetrics metrics;
     metrics.client_id = c;
     metrics.share_count = pi.shares;
     metrics.num_gates = pi.gate_end - pi.gate_start;
@@ -202,7 +208,8 @@ int main(int argc, char** argv) try {
                     W0_wire[wire] = W0_dsts[i];
                     for (int j = 0; j < 16; j++) {
                         const auto& se = encs[i][j];
-                        sendBoundaryEncodingShares(&relay, se.ot_enc.enc1, se.ot_enc.enc2, packBoundaryMask(se.r), boundaryShareTag(c, wire, j, pi.num_wires), pi.shares, pp, metrics);
+                        const auto tag = boundaryShareTag(c, wire, j, pi.num_wires);
+                        relay.sendPair(*io, se.ot_enc.enc1, se.ot_enc.enc2, tag, packBoundaryMask(se.r), pi.shares, pp, metrics);
                     }
                 }
             }
@@ -275,7 +282,8 @@ int main(int argc, char** argv) try {
                 auto [wire, consumer] = pi.boundary_out[base + i];
                 for (int j = 0; j < 16; j++) {
                     const auto& re = encs[i][j];
-                    sendBoundaryEncodingShares(&relay, re.ot_enc.enc1, re.ot_enc.enc2, packBoundaryMask(re.s_concat), boundaryShareTag(consumer, wire, j, pi.num_wires), pi.shares, pp, metrics);
+                    const auto tag = boundaryShareTag(consumer, wire, j, pi.num_wires);
+                    relay.sendPair(*io, re.ot_enc.enc1, re.ot_enc.enc2, tag, packBoundaryMask(re.s_concat), pi.shares, pp, metrics);
                 }
             }
         }
@@ -291,9 +299,8 @@ int main(int argc, char** argv) try {
 
     // ── Compute and send OT-ARE encodings for input wires ───────────────────
     io->flush();
-    metrics.wire_boundary_bytes = relay.wire_bytes();
-    sendShuffledInputs(relay, pi, args.input_bits, W0_wire, delta, pp, ot_pool, metrics);
-    metrics.wire_ot_are_bytes = relay.wire_bytes() - metrics.wire_boundary_bytes;
+    sendShuffledInputs(*io, relay, pi, args.input_bits, W0_wire, delta, pp, ot_pool, metrics);
+    io->flush();
     relay.finish();
     metrics.wire_total_bytes = io->counter + relay.wire_bytes();
 

@@ -1,6 +1,8 @@
 #include "net_serialize.h"
 #include "gc_protocol.h"
 #include "circuit_stats.h"
+#include "lcb_nodes.h"
+#include "distinct_presence.h"
 #include "gaussian_noise.h"
 #include "workload_noise.h"
 #include "../secure-shuffler/crypto.h"
@@ -16,11 +18,12 @@ struct SetupArgs {
     int num_clients = 2;
     std::string circuit = "treemech";
     int T = -1, D = 2, K = 8, NB = 8;
-    int shares = 2;
+    int shares = 184;
     PartitionMode partition_mode = PART_TOPOLOGICAL_BALANCED;
     double gamma = 0.2;
     std::filesystem::path out;
     std::string input_owners_file;
+    std::string distinct_method;
     bool benchmark_fixture = false;
     bool sample_gaussian = false;
     bool sample_noise = false;
@@ -43,6 +46,7 @@ static SetupArgs parseArgs(int argc, char** argv) {
         else if (arg == "--D") a.D = std::stoi(value());
         else if (arg == "--K") a.K = std::stoi(value());
         else if (arg == "--NB") a.NB = std::stoi(value());
+        else if (arg == "--distinct-method") a.distinct_method = value();
         else if (arg == "--shares") a.shares = std::stoi(value());
         else if (arg == "--partition" || arg == "--part") a.partition_mode = parsePartitionMode(value());
         else if (arg == "--unbalanced") a.partition_mode = PART_UNBALANCED;
@@ -70,6 +74,15 @@ static SetupArgs parseArgs(int argc, char** argv) {
     }
     if (a.benchmark_fixture && (a.K < 1 || a.K > 30 || a.NB < 1 || a.NB > 30 || a.D < 1))
         throw std::invalid_argument("Invalid dimensions for benchmark fixture sampling");
+    if (a.circuit == "distinct") {
+        if (a.num_clients < 2 || (a.num_clients & (a.num_clients - 1)) || a.K < 1 || a.NB < 1)
+            throw std::invalid_argument("Distinct requires a power-of-two client count >= 2 and positive widths");
+        if (a.distinct_method.empty()) a.distinct_method = "bitonic_sort";
+        if (a.distinct_method != "bitonic_sort" && !(a.distinct_method == "byte_presence" && a.K == 8))
+            throw std::invalid_argument("Use bitonic_sort, or byte_presence with 8-bit data");
+    } else if (!a.distinct_method.empty()) {
+        throw std::invalid_argument("--distinct-method requires --circuit distinct");
+    }
     return a;
 }
 
@@ -95,10 +108,14 @@ static emp::BristolFormat* buildCircuit(const SetupArgs& a) {
         return buildSortingCircuit(n_sort, a.K);
     if (a.circuit == "select")
         return buildSelectionCircuit(n_sort, a.D, a.NB);
-    if (a.circuit == "lcb")
+    if (a.circuit == "lcb") {
+        if (a.K <= 30) return lcb::buildNodeCircuit(lcb::Layout(T, a.D, a.K));
         return buildLinearContextualCircuit(T, a.D, a.K);
-    if (a.circuit == "distinct")
-        return buildDistinctElementsCircuit(n_sort, a.K, a.NB);
+    }
+    if (a.circuit == "distinct") {
+        if (a.distinct_method == "byte_presence") return buildDistinctBytePresence(N, a.NB);
+        return buildDistinctElementsCircuit(N, a.K, a.NB);
+    }
     if (a.circuit == "distincthist")
         return buildDistinctElementsHistogramCircuit(n_sort, a.K, a.NB);
     std::cerr << "Unknown circuit: " << a.circuit << std::endl;
@@ -172,6 +189,7 @@ static std::vector<int> sampleInputBits(const SetupArgs& a, emp::BristolFormat* 
         std::uniform_int_distribution<int> val_dist(0, max_val);
 
         const int total_data_bits = T * D * K;
+        bits.resize(2 * total_data_bits);
         for (int t = 0; t < T; t++) {
             for (int dim = 0; dim < D; dim++) {
                 int v = val_dist(rng);
@@ -243,7 +261,14 @@ static workload_noise::InputConfig makeNoiseConfig(const SetupArgs& args, const 
     const int noise_end = static_cast<int>(owners.size()) - (args.circuit == "distincthist");
     int first_wire = noise_end - width;
     if (args.circuit == "select") first_wire = noise_end - args.D * width;
-    if (args.circuit == "lcb") first_wire = noise_end / 2;
+    if (args.circuit == "lcb") {
+        first_wire = noise_end / 2;
+        for (int w = first_wire; w < noise_end; w += width)
+            if (!std::all_of(owners.begin() + w, owners.begin() + w + width,
+                             [&](int owner) { return owner == owners[w]; }))
+                throw std::invalid_argument("Each sampled LCB noise word must have one owner");
+        return {args.circuit, -1, first_wire, width, args.T > 0 ? args.T : args.num_clients};
+    }
     const int owner = owners.at(first_wire);
     if (!std::all_of(owners.begin() + first_wire, owners.begin() + noise_end,
                      [owner](int other) { return other == owner; }))
@@ -252,8 +277,8 @@ static workload_noise::InputConfig makeNoiseConfig(const SetupArgs& args, const 
     return {args.circuit, owner, first_wire, width, rounds};
 }
 
-static std::vector<int> writeSetup(const SetupArgs& args, emp::BristolFormat* circuit) {
-    auto owners = readInputOwners(args, circuit->n1 + circuit->n2);
+static void writeSetup(const SetupArgs& args, emp::BristolFormat* circuit,
+                       const std::vector<int>& owners) {
     const auto noise = args.sample_noise && workload_noise::supports(args.circuit)
         ? std::optional{makeNoiseConfig(args, owners)} : std::nullopt;
     auto partition = computePartitionByMode(circuit, args.num_clients, args.partition_mode, args.gamma);
@@ -267,6 +292,18 @@ static std::vector<int> writeSetup(const SetupArgs& args, emp::BristolFormat* ci
     std::filesystem::create_directory(private_dir);
     if (args.circuit == "gausssum" && (args.benchmark_fixture || args.sample_gaussian || args.sample_noise))
         writeGaussianSetup(args, owners, public_dir);
+    if (args.circuit == "distinct") {
+        std::ofstream file(public_dir / "distinct-method.txt");
+        file << args.distinct_method << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write distinct circuit method");
+    }
+    if (args.circuit == "lcb" && args.K <= 30) {
+        std::ofstream file(public_dir / "lcb-nodes.txt");
+        file << (args.T > 0 ? args.T : args.num_clients) << ' ' << args.D << ' ' << args.K << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write LCB node setup");
+    }
     if (noise) {
         std::ofstream file(public_dir / "noise.txt");
         file << noise->circuit << ' ' << noise->owner << ' ' << noise->first_wire << ' '
@@ -306,7 +343,6 @@ static std::vector<int> writeSetup(const SetupArgs& args, emp::BristolFormat* ci
              << partitionModeName(args.partition_mode) << ' ' << totalBoundaryPins(partition) << '\n';
     metadata.close();
     if (!metadata) throw std::runtime_error("Cannot write setup metadata");
-    return owners;
 }
 
 static void writeBenchmarkInputs(const SetupArgs& args, emp::BristolFormat* circuit,
@@ -351,7 +387,8 @@ int main(int argc, char** argv) try {
         return 0;
     }
 
-    const auto owners = writeSetup(args, circuit.get());
+    const auto owners = readInputOwners(args, circuit->n1 + circuit->n2);
+    writeSetup(args, circuit.get(), owners);
     const uint64_t end = monotonicNanos();
     if (args.benchmark_fixture) writeBenchmarkInputs(args, circuit.get(), owners);
     std::cout << std::fixed << std::setprecision(9)

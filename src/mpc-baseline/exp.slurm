@@ -5,7 +5,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=12
-#SBATCH --mem=8G
+#SBATCH --mem=100G
 #SBATCH --time=00:30:00
 #SBATCH --output=mpc-%A_%a.out
 #SBATCH --error=mpc-%A_%a.err

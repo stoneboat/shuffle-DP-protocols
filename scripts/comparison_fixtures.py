@@ -129,10 +129,16 @@ class Fixture:
         for client, row in enumerate(self.rows):
             data = "".join(bits(value, data_width) for value in row)
             owners.extend([str(client)] * len(data))
-            if client == self.noise_owner:
-                data += noise_bits
-            (directory / f"client-{client}.txt").write_text(data + "\n", encoding="ascii")
-        owners.extend([str(self.noise_owner)] * len(noise_bits))
+            if self.workload == "lcb":
+                start = client * len(data)
+                local_noise = noise_bits[start:start + len(data)]
+            else:
+                local_noise = noise_bits if client == self.noise_owner else ""
+            (directory / f"client-{client}.txt").write_text(data + local_noise + "\n", encoding="ascii")
+        if self.workload == "lcb":
+            owners *= 2
+        else:
+            owners.extend([str(self.noise_owner)] * len(noise_bits))
         path = directory / "owners.txt"
         path.write_text(" ".join(owners) + "\n", encoding="ascii")
         return path

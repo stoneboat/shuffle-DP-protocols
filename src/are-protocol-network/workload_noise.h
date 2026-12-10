@@ -60,29 +60,35 @@ inline bool supplyInput(const std::filesystem::path& public_setup, const Partiti
     std::ifstream file(path);
     InputConfig config{};
     if (!(file >> config.circuit >> config.owner >> config.first_wire >> config.width >> config.rounds)
-        || !supports(config.circuit) || config.owner < 0 || config.owner >= pi.num_clients
+        || !supports(config.circuit) || config.owner >= pi.num_clients
+        || (config.owner < 0 && !(config.circuit == "lcb" && config.owner == -1))
         || !supportedWidth(config.width) || config.rounds < 1)
         throw std::runtime_error("Invalid client noise setup");
 
     const bool has_constant = config.circuit == "distincthist";
     const int noise_end = pi.total_inputs - has_constant;
+    const bool local_nodes = config.circuit == "lcb" && config.owner == -1;
     if (config.first_wire < 1 || config.first_wire >= noise_end
-        || (noise_end - config.first_wire) % config.width != 0)
+        || (local_nodes && pi.total_inputs - config.first_wire != config.first_wire))
         throw std::runtime_error("Client noise does not fit the circuit's input wires");
 
     const auto first = std::lower_bound(pi.owned_inputs.begin(), pi.owned_inputs.end(), config.first_wire);
     const auto end = std::lower_bound(first, pi.owned_inputs.end(), noise_end);
-    const bool is_noise_owner = pi.client_id == config.owner;
-    const int owned_noise = is_noise_owner ? noise_end - config.first_wire : 0;
+    const int owned_noise = int(end - first);
+    const bool is_owner = pi.client_id == config.owner;
     if (bits.size() != static_cast<size_t>(first - pi.owned_inputs.begin())
-        || bits.find_first_not_of("01") != std::string::npos || end - first != owned_noise)
+        || bits.find_first_not_of("01") != std::string::npos
+        || (!local_nodes && owned_noise != (is_owner ? noise_end - config.first_wire : 0)))
         throw std::invalid_argument("Client noise sampling requires exactly the client's data bits");
 
-    if (is_noise_owner) {
+    const int sample_bits = config.circuit == "lcb" && is_owner ? config.first_wire : owned_noise;
+    if (sample_bits % config.width != 0)
+        throw std::runtime_error("Incomplete client noise word");
+    if (sample_bits) {
         PrivateRandom rng;
         const bool selection = config.circuit == "select";
         const double rate = config.circuit == "lcb" ? lcbRate(config.rounds) : 1.0;
-        for (int wire = config.first_wire; wire < noise_end; wire += config.width) {
+        for (int bit_offset = 0; bit_offset < sample_bits; bit_offset += config.width) {
             const uint32_t value = selection ? sampleGumbel(rng, config.width)
                                              : sampleLaplace(rng, config.width, rate);
             for (int bit = 0; bit < config.width; ++bit)

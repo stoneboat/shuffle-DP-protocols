@@ -43,7 +43,7 @@ static constexpr size_t ENCODED_DATA_SIZE = G1_SERIAL_SIZE + G2_SERIAL_SIZE + GT
 
 // ── Partition information sent to each client ───────────────────────────────
 struct PartitionInfo {
-    int shares = 2;
+    int shares = 184;
     int num_clients;
     int client_id;
     int total_inputs;
@@ -682,87 +682,18 @@ inline std::vector<int> recvIntVec(IO* io) {
     return v;
 }
 
-static constexpr size_t BOUNDARY_SHARE_BYTES = sizeof(uint64_t) + 2 * ENCODED_DATA_SIZE + sizeof(uint32_t);
-static constexpr size_t INPUT_OT_SHARE_BYTES = sizeof(uint64_t) + 2 * ENCODED_DATA_SIZE;
-
-template<bool HasMask = true, typename IO>
-inline void sendEncodingShares(IO* io, const EncodedData* values, size_t count, uint32_t mask, uint64_t tag, int shares, const PublicParams& pp) {
-    if (shares < 1) throw std::invalid_argument("Share count must be positive");
-    std::vector<EncodedData> remaining(values, values + count);
-    std::vector<char> buffer(sizeof(tag) + count * ENCODED_DATA_SIZE + (HasMask ? sizeof(mask) : 0));
-    emp::PRG prg;
-    for (int s = 0; s < shares; s++) {
-        memcpy(buffer.data(), &tag, sizeof(tag));
-        size_t offset = sizeof(tag);
-        for (auto& value : remaining) {
-            EncodedData share = value;
-            if (s + 1 < shares) {
-                G1::mul(share.part1, pp.g1, sampleAREScalar());
-                G2::mul(share.part2, pp.g2, sampleAREScalar());
-                GT::pow(share.part3, pp.gT, sampleAREScalar());
-                G1::sub(value.part1, value.part1, share.part1);
-                G2::sub(value.part2, value.part2, share.part2);
-                GT inverse;
-                GT::inv(inverse, share.part3);
-                GT::mul(value.part3, value.part3, inverse);
-            }
-            offset += share.part1.serialize(buffer.data() + offset, G1_SERIAL_SIZE);
-            offset += share.part2.serialize(buffer.data() + offset, G2_SERIAL_SIZE);
-            offset += share.part3.serialize(buffer.data() + offset, GT_SERIAL_SIZE);
-        }
-        if (offset != sizeof(tag) + count * ENCODED_DATA_SIZE) throw std::runtime_error("Invalid share size");
-        if constexpr (HasMask) {
-            uint32_t part = mask;
-            if (s + 1 < shares) { prg.random_data(&part, sizeof(part)); mask ^= part; }
-            memcpy(buffer.data() + offset, &part, sizeof(part));
-        }
-        io->send_data(buffer.data(), buffer.size());
-    }
-}
-
-template<bool HasMask = true, typename IO>
-inline uint32_t recvEncodingShares(IO* io, EncodedData* sum, size_t count, uint64_t expected_tag, int shares) {
-    if (shares < 1) throw std::invalid_argument("Share count must be positive");
-    uint32_t mask = 0;
-    std::vector<char> buffer(sizeof(uint64_t) + count * ENCODED_DATA_SIZE + (HasMask ? sizeof(mask) : 0));
-    for (int s = 0; s < shares; s++) {
-        io->recv_data(buffer.data(), buffer.size());
-        uint64_t tag;
-        memcpy(&tag, buffer.data(), sizeof(tag));
-        if (tag != expected_tag) throw std::runtime_error("Unexpected encoding share tag");
-        size_t offset = sizeof(tag);
-        for (size_t i = 0; i < count; i++) {
-            auto& value = sum[i];
-            EncodedData share;
-            if (share.part1.deserialize(buffer.data() + offset, G1_SERIAL_SIZE) != G1_SERIAL_SIZE) throw std::runtime_error("Invalid G1 share");
-            offset += G1_SERIAL_SIZE;
-            if (share.part2.deserialize(buffer.data() + offset, G2_SERIAL_SIZE) != G2_SERIAL_SIZE) throw std::runtime_error("Invalid G2 share");
-            offset += G2_SERIAL_SIZE;
-            if (share.part3.deserialize(buffer.data() + offset, GT_SERIAL_SIZE) != GT_SERIAL_SIZE || !isValidGT(share.part3)) throw std::runtime_error("Invalid GT share");
-            offset += GT_SERIAL_SIZE;
-            G1::add(value.part1, value.part1, share.part1);
-            G2::add(value.part2, value.part2, share.part2);
-            GT::mul(value.part3, value.part3, share.part3);
-        }
-        if constexpr (HasMask) {
-            uint32_t part;
-            memcpy(&part, buffer.data() + offset, sizeof(part));
-            mask ^= part;
-        }
-    }
-    return mask;
-}
-
-struct BoundaryEncodingSum {
-    EncodedData enc[2];
-    uint32_t mask = 0;
-    BoundaryEncodingSum() { for (auto& value : enc) { value.part1.clear(); value.part2.clear(); value.part3.setOne(); } }
-};
-
 inline uint64_t boundaryShareTag(int consumer, int wire, int byte, int num_wires) { return ((uint64_t)consumer * num_wires + wire) * 16 + byte; }
 
 inline uint64_t inputOTTag(int consumer, int wire, int byte, int total_inputs) {
     return (uint64_t(consumer) * total_inputs + wire) * 16 + byte;
+}
+
+inline std::vector<std::pair<int, int>> inputContributions(const PartitionInfo& part) {
+    std::vector<std::pair<int, int>> result;
+    for (int wire : part.garbled_inputs) result.emplace_back(wire, part.client_id);
+    for (auto entry : part.input_selections)
+        if (entry.second != part.client_id) result.push_back(entry);
+    return result;
 }
 
 inline void addOTEncoding(EncodedData& sum, const EncodedData& value) {
@@ -775,18 +706,6 @@ inline uint32_t packBoundaryMask(const std::vector<int>& bits) {
     for (size_t i = 0; i < bits.size(); i++) mask |= (uint32_t)bits[i] << i;
     return mask;
 }
-
-template<typename IO>
-inline void sendBoundaryEncodingShares(IO* io, const EncodedData& first, const EncodedData& second, uint32_t mask, uint64_t tag, int shares, const PublicParams& pp, ClientMetrics& metrics) {
-    ScopedTimer timer(metrics.share_time_us);
-    EncodedData values[2] = {first, second};
-    sendEncodingShares(io, values, 2, mask, tag, shares, pp);
-    metrics.share_messages += shares;
-    metrics.share_bytes += shares * BOUNDARY_SHARE_BYTES;
-}
-
-template<typename IO>
-inline void recvBoundaryEncodingShares(IO* io, BoundaryEncodingSum& sum, uint64_t tag, int shares) { sum.mask ^= recvEncodingShares(io, sum.enc, 2, tag, shares); }
 
 // ── PartitionInfo send/recv ─────────────────────────────────────────────────
 

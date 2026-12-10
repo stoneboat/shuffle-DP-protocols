@@ -26,7 +26,7 @@ int positive_int(std::string_view arg) {
 
 void relay(int clients, int base_port) {
     if (base_port > 65535 || clients > (65535 - base_port) / 2) {
-        throw std::invalid_argument("relay ports exceed TCP range");
+        throw std::invalid_argument("shuffler ports exceed TCP range");
     }
     secure_shuffler::Shuffler shuffler;
     std::uint64_t payload_bytes = 0;
@@ -46,7 +46,7 @@ void relay(int clients, int base_port) {
             if (length == 0) break;
             // Bound the allocation without inspecting the application record format.
             if (length > max_frame_bytes) {
-                throw std::runtime_error("relay frame exceeds 1 MiB limit");
+                throw std::runtime_error("shuffler frame exceeds 1 MiB limit");
             }
             secure_shuffler::Bytes box(length);
             input->recv_data(box.data(), box.size());
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         relay(positive_int(argv[1]), positive_int(argv[2]));
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "Relay failed: " << error.what() << '\n';
+        std::cerr << "Shuffler failed: " << error.what() << '\n';
         return 1;
     }
 }

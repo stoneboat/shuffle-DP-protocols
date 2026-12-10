@@ -25,7 +25,7 @@ EMP_RPATH = -Wl,-rpath,$(abspath $(EMP_DIR)/lib)
 EMP_LIBS = -L$(EMP_DIR)/lib -lemp-tool $(EMP_RPATH) -lcrypto -lpthread
 LDFLAGS = $(MCL_DIR)/lib/libmcl.a $(EMP_LIBS)
 
-HEADERS = net_serialize.h circuit_stats.h \
+HEADERS = net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h lcb_nodes.h distinct_presence.h \
           $(ARE_DIR)/gc_protocol.h \
           $(ARE_DIR)/metrics.h \
           $(ARE_DIR)/ot/rabin_ot_are.h \
@@ -68,13 +68,21 @@ $(BIN_DIR)/gen_tables: gen_tables.cpp $(HEADERS) | $(BIN_DIR)
 $(BIN_DIR)/test_input_shares: $(ARE_DIR)/test/test_input_shares.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
+$(BIN_DIR)/test_distinct: $(ARE_DIR)/test/test_distinct.cpp $(HEADERS) | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
+$(BIN_DIR)/test_lcb: $(ARE_DIR)/test/test_lcb.cpp $(HEADERS) | $(BIN_DIR)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+
 $(BIN_DIR)/test_selection: $(ARE_DIR)/test/test_selection.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BIN_DIR)/test_circuit_stats: $(ARE_DIR)/test/test_circuit_stats.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-test: $(BIN_DIR)/test_input_shares $(BIN_DIR)/test_selection $(BIN_DIR)/test_circuit_stats
+test: $(BIN_DIR)/test_distinct $(BIN_DIR)/test_lcb $(BIN_DIR)/test_input_shares $(BIN_DIR)/test_selection $(BIN_DIR)/test_circuit_stats
+	$(abspath $(BIN_DIR))/test_distinct
+	$(abspath $(BIN_DIR))/test_lcb
 	$(abspath $(BIN_DIR))/test_input_shares
 	$(abspath $(BIN_DIR))/test_selection
 	$(abspath $(BIN_DIR))/test_circuit_stats

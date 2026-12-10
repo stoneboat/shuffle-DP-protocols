@@ -73,19 +73,19 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
     inputs = int(a["input_records"])
     boundaries = int(a["boundary_records"])
     if partition == "unbal":
-        expected_inputs = sum(1 if owner == 0 else 2 for owner in owners) * 16 * SHARES
+        expected_inputs = sum(1 if owner == 0 else 2 for owner in owners) * 16 * 6 * SHARES
         if inputs != expected_inputs or boundaries != 0:
             raise ValueError(f"Wrong input or boundary count for one garbler; see {case_dir}")
     ingress = sum(int(c["relay_wire_bytes"]) for c in clients)
     egress = int(r["egress_wire_bytes"])
-    if (inputs + boundaries != nr or inputs % (16 * SHARES) or
+    if (inputs + boundaries != nr or inputs % (16 * 6 * SHARES) or
             ingress != int(r["ingress_wire_bytes"]) or ingress != payload + 4 * (nr + n) or
             egress != payload + 4 * (nr + 1) or
             int(r["records"]) != nr or int(a["records"]) != nr or
             int(r["payload_bytes"]) != payload or int(a["payload_bytes"]) != payload or
-            boundaries < 0 or boundaries % (32 * SHARES) or
+            boundaries < 0 or boundaries % (32 * 7 * SHARES) or
             (partition == "topo_bal" and boundaries == 0) or
-            payload != inputs * 1016 + boundaries * 1020):
+            payload != nr * 90):
         raise ValueError(f"Share counts or byte totals disagree; see {case_dir}")
     return dict(clients=n, partition=partition, k=K, requested_noise_bits=NB,
                 effective_noise_bits=len(owners)-n*K-1, fixed_noise=noise, shares=SHARES,

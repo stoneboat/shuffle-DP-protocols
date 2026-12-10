@@ -1,4 +1,5 @@
 #include "net_serialize.h"
+#include "lcb_nodes.h"
 #include "gc_protocol.h"
 #include "../secure-shuffler/integration/evaluator_receive_shares.h"
 #include <iomanip>
@@ -30,6 +31,8 @@ int main(int argc, char** argv) try {
     const auto args = parseArgs(argc, argv);
     const auto public_setup = args.setup / "public";
     const auto metadata = readExperiment(public_setup);
+    const auto nodes = lcb::readLayout(public_setup / "lcb-nodes.txt");
+    const auto increments = lcb::readLayout(public_setup / "lcb-increments.txt");
     const int N = metadata.n_clients;
     if (args.base_port < 1 || args.base_port > 65535 || N > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
@@ -45,7 +48,6 @@ int main(int argc, char** argv) try {
     secret_file.recv_data(secret_key.data(), secret_key.size());
     secure_shuffler::Analyzer analyzer(public_key, secret_key);
     sodium_memzero(secret_key.data(), secret_key.size());
-    secure_shuffler::integration::EvaluatorShareReceiver batch(parts);
 
     std::vector<std::unique_ptr<emp::NetIO>> sockets;
     sockets.reserve(N);
@@ -71,14 +73,14 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("Missing boundary PX lookup table. Run bin/gen_tables first");
     }
     double boundary_decode_us = 0;
+    secure_shuffler::integration::EvaluatorShareReceiver batch(parts);
+    using masked_aggregation::Kind;
+    const auto& pp = ot_decode.getParams();
     auto receive_boundary = [&](int consumer, int wire) {
-        BoundaryEncodingSum sums[16];
-        for (int j = 0; j < 16; ++j)
-            batch.boundary(boundaryShareTag(consumer, wire, j, circuit.num_wires), sums[j]);
-        ScopedTimer timer(boundary_decode_us);
         uint8_t diff0[16], diff1[16];
         for (int j = 0; j < 16; j++) {
-            auto& sum = sums[j];
+            auto sum = batch.unmask(Kind::boundary, boundaryShareTag(consumer, wire, j, circuit.num_wires), pp);
+            ScopedTimer timer(boundary_decode_us);
             std::vector<int> mask(16);
             for (int bit = 0; bit < 16; bit++) mask[bit] = (sum.mask >> bit) & 1;
             auto [first, second] = pxt_decode.DecodeAggregated(sum.enc[0], sum.enc[1], mask);
@@ -95,10 +97,15 @@ int main(int argc, char** argv) try {
     const uint64_t start_ns = waitForBenchmarkStart("evaluator");
     for (int c = 0; c < N; c++) {
         auto* io = sockets[c].get();
+        auto read_boundary = [&](int consumer, int wire) {
+            for (int j = 0; j < 16; ++j)
+                batch.readDirect(*io, Kind::boundary, boundaryShareTag(consumer, wire, j, circuit.num_wires));
+        };
         if (args.verbose)
             std::cout << "[Evaluator] Processing client " << c << "..." << std::endl;
 
         // ── Receive garbled tables ───────────────────────────────────────
+        for (const auto& edge : parts[c].boundary_in) read_boundary(c, edge.first);
         garble_seeds[c] = recvBlock(io);
         int n_tables = recvCount(io);
         if (n_tables > 0) {
@@ -107,13 +114,16 @@ int main(int argc, char** argv) try {
             all_garbled_tables.insert(all_garbled_tables.end(), tables.begin(), tables.end());
         }
 
+        for (auto [wire, consumer] : parts[c].boundary_out) read_boundary(consumer, wire);
         int n_out = recvInt(io);
         if (n_out != (int)parts[c].output_wires.size()) throw std::runtime_error("Output count mismatch");
         for (int wire : parts[c].output_wires) {
             if (recvInt(io) != wire) throw std::runtime_error("Unexpected output wire");
             output_decode_bits[wire - circuit.out_base] = recvBool(io);
         }
-
+        for (auto [wire, consumer] : inputContributions(parts[c]))
+            for (int j = 0; j < 16; ++j)
+                batch.readDirect(*io, Kind::input, inputOTTag(consumer, wire, j, circuit.total_inputs));
     }
 
     batch.receive(relay, analyzer);
@@ -135,9 +145,9 @@ int main(int argc, char** argv) try {
             int wire = parts[c].garbled_inputs[i];
             uint8_t bytes[16];
             for (int j = 0; j < 16; ++j) {
-                auto sum = batch.input(inputOTTag(c, wire, j, total_inputs));
+                auto sum = batch.unmask(Kind::input, inputOTTag(c, wire, j, total_inputs), pp);
                 ScopedTimer timer(input_decode_us);
-                auto decoded = ot_decode.DecodeAggregated(sum[0], sum[1]);
+                auto decoded = ot_decode.DecodeAggregated(sum.enc[0], sum.enc[1]);
                 if (decoded.empty()) throw std::runtime_error("Shuffled input ARE decode failed");
                 bytes[j] = bitsToUint8(decoded);
             }
@@ -190,26 +200,29 @@ int main(int argc, char** argv) try {
     }
 
     // ── Phase 4: Decode outputs ─────────────────────────────────────────────
-    std::vector<int> output_bits(circuit.out_n);
+    std::string output_bits(circuit.out_n, '0');
     for (int i = 0; i < circuit.out_n; i++) {
         int w = circuit.out_base + i;
         if (output_decode_bits[i] < 0) throw std::runtime_error("Missing output decoding bit");
-        output_bits[i] = (int)emp::getLSB(source_wires[w]) ^ output_decode_bits[i];
+        output_bits[i] = '0' + (int(emp::getLSB(source_wires[w])) ^ output_decode_bits[i]);
     }
 
+    if (nodes) output_bits = lcb::prefixesFromNodes(*nodes, output_bits);
+    else if (increments) output_bits = lcb::decodePrefixes(*increments, output_bits);
     const uint64_t end_ns = start_ns ? monotonicNanos() : 0;
     const double evaluate_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - eval_start).count();
     if (start_ns)
         std::cout << std::fixed << std::setprecision(9) << "ARE_ONLINE wall_seconds="
                   << double(end_ns - start_ns) / 1e9 << '\n';
-    {
-        std::cout << "[Evaluator] Output bits: ";
-        for (int b : output_bits) std::cout << b;
-        std::cout << std::endl;
-    }
+    std::cout << "[Evaluator] Output bits: " << output_bits << std::endl;
 
     const double decode_s = (boundary_decode_us + input_decode_us) / 1e6;
-    std::cout << "P3_ANALYZER decrypt_s=" << batch.decrypt_us / 1e6
+    std::cout << "P3_ANALYZER aggregation=scalar_masks shares_per_mask=" << circuit.shares;
+    if (metadata.circuit_name == "lcb") {
+        const char* circuit_name = increments ? "noisy_increments" : "fenwick";
+        std::cout << " lcb_circuit=" << (nodes ? "fenwick_nodes" : circuit_name);
+    }
+    std::cout << " decrypt_s=" << batch.decrypt_us / 1e6
               << " aggregate_s=" << batch.aggregate_us / 1e6 << " decode_s=" << decode_s
               << " evaluate_s=" << evaluate_s
               << " payload_bytes=" << batch.payload_bytes << " records=" << batch.records

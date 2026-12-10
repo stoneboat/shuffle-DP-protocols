@@ -2,8 +2,8 @@
 #SBATCH --partition=cpu-large
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=24
-#SBATCH --mem=64G
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=100G
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/%x-%j.out
 #SBATCH --error=logs/%x-%j.err
@@ -11,6 +11,7 @@
 set -euo pipefail
 
 cd "$SLURM_SUBMIT_DIR"
+ulimit -Sn "$(ulimit -Hn)"
 for file in bin/setup bin/client bin/evaluator bin/relay; do
     if [[ ! -x "$file" ]]; then
         echo "Build the network programs first: missing $file" >&2
@@ -24,18 +25,34 @@ for file in bin/lookup_12.mmap.bin bin/lookup_20.mmap.bin; do
     fi
 done
 
+SHARES="${SHARES:-184}"
 output_dir="benchmark/phoenix"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
-if [[ "${1:-}" == --fixture ]] && (( $# == 4 )); then
+if [[ "${1:-}" == --fixture ]] && (( $# == 4 || $# == 5 )); then
     fixture_name="${2##*/}"
-    srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 run_experiment.py \
-        --out "$output_dir/${fixture_name%.txt}-$3-$SLURM_JOB_ID" \
-        --port "$4" --fixture "$2" --fixture-partition "$3" --fixture-shares "${SHARES:-2}"
-    exit
+    name=${fixture_name%.txt}
+    options=(--port "$4" --fixture "$2" --fixture-shares "$SHARES")
+    if (( $# == 5 )); then
+        if [[ "$fixture_name" != distinct-* || ( "$5" != bitonic_sort && "$5" != byte_presence ) ]]; then
+            echo "Expected a distinct fixture and bitonic_sort or byte_presence" >&2
+            exit 2
+        fi
+        options+=(--fixture-distinct-method "$5")
+        name+="-$5"
+    fi
+    partitions=("$3")
+    if [[ "$3" == both ]]; then partitions=(unbal min_max_in); fi
+    status=0
+    for partition in "${partitions[@]}"; do
+        srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 run_experiment.py \
+            --out "$output_dir/$name-$partition-$SLURM_JOB_ID" --fixture-partition "$partition" \
+            "${options[@]}" || status=$?
+    done
+    exit "$status"
 fi
 if (( $# != 5 )); then
     echo "Usage: sbatch -A ACCOUNT exp.slurm CIRCUIT CLIENTS GATE_PARTITION OWNERS_DIR BASE_PORT" >&2
-    echo "   or: sbatch -A ACCOUNT exp.slurm --fixture FIXTURE GATE_PARTITION BASE_PORT" >&2
+    echo "   or: sbatch -A ACCOUNT exp.slurm --fixture FIXTURE PARTITION_OR_BOTH BASE_PORT [DISTINCT_METHOD]" >&2
     exit 2
 fi
 circuit="$1"
@@ -51,7 +68,6 @@ fi
 K="${K:-8}"
 D="${D:-2}"
 NB="${NB:-8}"
-SHARES="${SHARES:-2}"
 mkdir -p "$output_dir"
 run="$output_dir/$circuit-$clients-$gate_partition-$SLURM_JOB_ID"
 

@@ -86,7 +86,7 @@ void test_three_element_permutations() {
         for (std::uint32_t second = 0; second < 2; ++second) {
             auto order = input;
             unsigned calls = 0;
-            secure_shuffler::detail::permute(order, [&](std::uint32_t bound) {
+            secure_shuffler::detail::permute(order, [&](std::size_t bound) {
                 check(calls < 2 && bound == 3 - calls, "Unexpected shuffle draw");
                 return calls++ == 0 ? first : second;
             });
@@ -97,6 +97,18 @@ void test_three_element_permutations() {
         }
     }
     check(seen.size() == 6, "Distinct draws must produce all six permutations");
+}
+
+void test_wide_shuffle_indices() {
+    const std::uint64_t high = std::uint64_t{1} << 32;
+    unsigned draws = 0;
+    const auto index = secure_shuffler::detail::uniform_index64(high + 1, [&] {
+        return draws++ == 0 ? std::uint64_t{0} : high;
+    });
+    check(draws == 2 && index == high, "Incorrect rejection or truncation of a wide shuffle index");
+    const auto max_word = std::numeric_limits<std::uint64_t>::max();
+    check(secure_shuffler::detail::uniform_index64(high, [=] { return max_word; }) == high - 1,
+          "Incorrect shuffle index at the 32-bit boundary");
 }
 
 void test_batches() {
@@ -140,6 +152,7 @@ int main() {
         test_encryption();
         test_rejection();
         test_three_element_permutations();
+        test_wide_shuffle_indices();
         test_batches();
         std::cout << "Secure shuffler tests passed\n";
         return 0;

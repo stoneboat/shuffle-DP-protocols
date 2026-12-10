@@ -34,8 +34,8 @@ def read_metrics(out, role, prefix):
     return dict(field.split("=", 1) for field in lines[0].split()[1:])
 
 
-def collect_results(out, sync, client_roles, csv_path, metadata, fixture=None, fixture_id=None):
-    n, circuit, width, partition, _ = metadata
+def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fixture_id=None):
+    n, circuit, width, partition, _ = (public / "experiment.txt").read_text().split()
     online = read_metrics(out, "analyzer", "ARE_ONLINE")
     evaluator = read_metrics(out, "analyzer", "P3_ANALYZER")
     relay = read_metrics(out, "relay", "P3_RELAY")
@@ -53,6 +53,13 @@ def collect_results(out, sync, client_roles, csv_path, metadata, fixture=None, f
         "client_to_relay_bytes": ingress, "relay_to_evaluator_bytes": egress,
         "client_to_evaluator_bytes": direct, "total_communication_bytes": ingress + egress + direct,
     }
+    if "aggregation" in evaluator:
+        row.update(aggregation=evaluator["aggregation"], shares_per_mask=evaluator["shares_per_mask"])
+    if circuit == "distinct":
+        method = public / "distinct-method.txt"
+        row["distinct_circuit"] = method.read_text().strip() if method.exists() else "bitonic_sort"
+    if "lcb_circuit" in evaluator:
+        row["lcb_circuit"] = evaluator["lcb_circuit"]
     prefix = "[Evaluator] Output bits:"
     outputs = [line for line in (out / "analyzer.log").read_text().splitlines() if line.startswith(prefix)]
     if fixture is not None:
@@ -65,6 +72,7 @@ def collect_results(out, sync, client_roles, csv_path, metadata, fixture=None, f
                    expected=fixture.expected, output=observed)
         if circuit == "lcb":
             row["lcb_dimension"] = fixture.dimension
+            row["lcb_noise_ownership"] = "per_round"
     with (out / "online.csv").open("x", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=row, lineterminator="\n")
         writer.writeheader()
@@ -98,10 +106,9 @@ def run(args, fixture=None):
             writer.writerow(["setup_wall_seconds"])
             writer.writerow([setup_metrics["wall_seconds"]])
     public = setup / "public"
-    metadata = (public / "experiment.txt").read_text().split()
-    n = int(metadata[0])
+    n = int((public / "experiment.txt").read_text().split()[0])
     if not 1 <= args.port <= 65535 or not 1 <= n <= (65535 - args.port) // 2:
-        raise ValueError("Client and relay ports exceed the TCP port range")
+        raise ValueError("Client and shuffler ports exceed the TCP port range")
     inputs = args.inputs_dir.resolve() if args.inputs_dir else setup / "fixtures"
     sync = out / "sync"
     sync.mkdir()
@@ -138,7 +145,7 @@ def run(args, fixture=None):
                 child.kill()
         for child in children.values():
             child.wait()
-    collect_results(out, sync, client_roles, csv_path, metadata, fixture,
+    collect_results(out, sync, client_roles, csv_path, public, fixture,
                     args.fixture.stem if fixture else None)
 
 
@@ -152,9 +159,11 @@ def main():
     inputs.add_argument("--inputs-dir", type=Path, help="one client-N.txt file per client")
     inputs.add_argument("--fixture", type=Path, help="shared comparison fixture")
     parser.add_argument("--fixture-partition", default="min_max_in")
-    parser.add_argument("--fixture-shares", type=int, default=2)
+    parser.add_argument("--fixture-distinct-method", choices=("bitonic_sort", "byte_presence"),
+                        default=os.environ.get("ARE_DISTINCT_METHOD"))
+    parser.add_argument("--fixture-shares", type=int, default=184)
     parser.add_argument("--csv", type=Path, help="per-client CSV destination")
-    parser.add_argument("--timeout", type=int, default=7200)
+    parser.add_argument("--timeout", type=int, default=os.environ.get("ARE_TIMEOUT_SECONDS", 7200))
     parser.add_argument("setup_options", nargs=argparse.REMAINDER, help="options for bin/setup after --")
     args = parser.parse_args()
     if args.setup_options[:1] == ["--"]:
@@ -176,6 +185,8 @@ def main():
                     "--NB", "8", "--D", str(fixture.dimension or 2), "--partition", args.fixture_partition,
                     "--shares", str(args.fixture_shares), "--input-owners", owners,
                 ]
+                if circuit == "distinct" and args.fixture_distinct_method is not None:
+                    args.setup_options.extend(["--distinct-method", args.fixture_distinct_method])
                 run(args, fixture)
         else:
             run(args)

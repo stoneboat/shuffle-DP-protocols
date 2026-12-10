@@ -37,13 +37,13 @@ void example() {
 
 - `crypto.h` defines `Client` and `Analyzer`. Each analyzer generates a key pair with `crypto_box_keypair`. Only its public key is exported. Each `encrypt` call uses `crypto_box_seal` with a fresh ephemeral key. `decrypt` calls `crypto_box_seal_open` and throws `std::invalid_argument` for a malformed box, a failed integrity check, or a recipient-key mismatch. The analyzer wipes its secret key on destruction.
 - A plaintext is an arbitrary byte string, including the empty string. A sealed box consists of a 32-byte ephemeral X25519 public key, a 16-byte Poly1305 tag, and the XSalsa20-encrypted payload. The overhead is exactly 48 bytes. Libsodium derives the nonce from the ephemeral and recipient public keys. The caller supplies one complete box per record. [Libsodium sealed boxes](https://doc.libsodium.org/public-key_cryptography/sealed_boxes)
-- `shuffler.h` accepts one ciphertext and optional ingress metadata per `submit`. It stores only the ciphertext, without a sender field or a per-client sub-batch. `flush()` empties the queue and transfers a flat vector to the caller for delivery. Fisher–Yates selects each swap index with libsodium’s unbiased `randombytes_uniform` over the remaining records. The 32-bit sampler supports at most `UINT32_MAX` records per batch, subject to available memory. Empty and singleton batches are valid. Any ordering, including the input ordering, is a possible outcome. [Libsodium random data](https://doc.libsodium.org/generating_random_data)
+- `shuffler.h` accepts one ciphertext and optional ingress metadata per `submit`. It stores only the ciphertext, without a sender field or a per-client sub-batch. `flush()` empties the queue and transfers a flat vector to the caller for delivery. Fisher–Yates samples swap indices using libsodium’s `randombytes_uniform` for 32-bit bounds and rejection sampling from uniform 64-bit words for larger bounds. The full batch resides in memory. Empty and singleton batches are valid. Any ordering, including the input ordering, is a possible outcome. [Libsodium random data](https://doc.libsodium.org/generating_random_data)
 
 ## Trust and observable metadata
 
 Clients must receive the authentic analyzer public key. The model assumes an honest shuffler that mixes the full batch, discards sender associations, and does not collude with the analyzer. The analyzer controls the private key. C++ role separation in one address space exercises the interfaces only. Deployment would require separate trust domains.
 
-The shuffler can observe arrivals, sender information at ingress, lengths, and batch size. The analyzer sees record lengths and plaintexts, which may themselves identify a sender. Unpadded lengths, timing, small batches, and logs can reveal links. Anyone observing the ciphertext bytes on both sides can match them exactly. Sealed boxes detect modifications to individual messages. Anyone with the public key can submit a new valid record, and a dishonest relay could insert, drop or replay complete boxes. P1 supplies neither sender authentication nor verifiable delivery. The shuffle alone gives no differential privacy guarantee.
+The shuffler can observe arrivals, sender information at ingress, lengths, and batch size. The analyzer sees record lengths and plaintexts, which may themselves identify a sender. Unpadded lengths, timing, small batches, and logs can reveal links. Anyone observing the ciphertext bytes on both sides can match them exactly. Sealed boxes detect modifications to individual messages. Anyone with the public key can submit a new valid record, and a dishonest shuffler could insert, drop or replay complete boxes. P1 supplies neither sender authentication nor verifiable delivery. The shuffle alone gives no differential privacy guarantee.
 
 ## Correctness results
 
@@ -62,7 +62,7 @@ For benchmark setup, measurements, and reproduction commands, see [the preflight
 
 ## Reproduce P2
 
-From `src/secure-shuffler/`, use the libsodium environment described above. The following creates a new CSV without overwriting the preflight run:
+From `src/secure-shuffler/`, use the libsodium environment described above. The following reproduces the historical group-share payload sizes. Use 42 plaintext bytes to benchmark the current mask-share record.
 
 ```bash
 make test benchmark
@@ -94,7 +94,7 @@ The notebook reads the [raw CSV](benchmark/csv/p2-preflight.csv), takes medians 
 
 ## Reproduce the P3 loopback integration
 
-The network Makefile builds setup, client, evaluator, and relay together. The integration Makefile delegates to the network build. Use the mcl v3.08 and EMP-tool 0.3.0 install prefixes from the [repository build instructions](../../README.md), plus the libsodium settings above. From the repository root:
+The network Makefile builds setup, client, evaluator, and shuffler together. The integration Makefile delegates to the network build. Use the mcl v3.08 and EMP-tool 0.3.0 install prefixes from the [repository build instructions](../../README.md), plus the libsodium settings above. From the repository root:
 
 ```bash
 export MCL_DIR="$PWD/src/utils/mcl/install"         # or your existing absolute prefix
@@ -103,7 +103,7 @@ export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/li
 make -j2 -C src/are-protocol-network MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
 ```
 
-Setup writes the public partition and encryption key before the roles start. Each client sends its garbled circuit and final decoding bits to the evaluator and its encrypted shares to the relay. The relay forwards one mixed batch to the evaluator. The timing window runs from client encoding through decoding the result.
+Setup writes the public partition and evaluator key before the roles start. Each client sends its masked triples over its existing evaluator connection in public partition order. Each sealed share contains an 8-byte tag, a 1-byte input/boundary identifier, a 1-byte coordinate and a 32-byte payload. The seventh boundary coordinate holds an independently shared 32-bit XOR mask with zero padding. The shuffler permutes the flat batch once. Restricting a uniform permutation to each disjoint coordinate list gives independent uniform orders for those lists. The evaluator combines the direct triples by tag and cancels the sums of their masks after receiving the shuffled shares. Each sealed record occupies 90 bytes plus a 4-byte length prefix on each shuffler hop. The timing window includes client encoding through decoding the result.
 
 Set `tables` to the directory containing `lookup_12.mmap.bin` and `lookup_20.mmap.bin`. To create them if needed:
 

@@ -24,8 +24,9 @@ constexpr char header[] =
     "client_encrypt_s,shuffler_ingress_s,shuffler_permute_s,analyzer_decrypt_s,processing_s,"
     "client_shuffler_bytes,shuffler_analyzer_bytes,encrypt_msg_s,decrypt_msg_s,end_to_end_msg_s,peak_rss_kib";
 
-std::uint32_t positive_number(std::string_view text) {
-    std::uint32_t value = 0;
+template<class Integer = std::uint32_t>
+Integer positive_number(std::string_view text) {
+    Integer value = 0;
     const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
     if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || value == 0) {
         throw std::invalid_argument("expected a positive integer");
@@ -36,9 +37,12 @@ std::uint32_t positive_number(std::string_view text) {
 // Each worker owns a contiguous slice. Joining each phase also propagates worker errors.
 template<class F>
 void parallel_records(std::size_t messages, std::size_t threads, F handle) {
+    const auto per_worker = messages / threads;
+    const auto extra = messages % threads;
     auto run = [&](std::size_t worker) {
-        for (std::size_t i = messages * worker / threads;
-             i < messages * (worker + 1) / threads; ++i) {
+        const auto begin = per_worker * worker + std::min(worker, extra);
+        const auto end = begin + per_worker + (worker < extra);
+        for (std::size_t i = begin; i < end; ++i) {
             handle(i);
         }
     };
@@ -99,7 +103,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc != 5) throw std::invalid_argument("usage: benchmark MESSAGES THREADS PLAINTEXT_BYTES REPETITION");
-        benchmark(positive_number(argv[1]), positive_number(argv[2]), positive_number(argv[3]), positive_number(argv[4]));
+        benchmark(positive_number<std::size_t>(argv[1]), positive_number(argv[2]),
+                  positive_number(argv[3]), positive_number(argv[4]));
         return 0;
     } catch (const std::exception& err) {
         std::cerr << err.what() << '\n';

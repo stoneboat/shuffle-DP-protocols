@@ -42,7 +42,7 @@ for (( n=2; n<=N_MAX; n*=2 )); do
     case_dir="$run_dir/$n"
     setup_options=(
         --circuit "$CIRCUIT" --partition "$PARTITION" --clients "$n"
-        --K "${K:-8}" --D "${D:-2}" --NB "${NB:-8}" --shares "${SHARES:-2}" --input-owners "$INPUT_OWNERS"
+        --K "${K:-8}" --D "${D:-2}" --NB "${NB:-8}" --shares "${SHARES:-184}" --input-owners "$INPUT_OWNERS"
     )
     if [[ "${ARE_SAMPLE_NOISE:-0}" == 1 ]]; then
         setup_options+=(--sample-noise)

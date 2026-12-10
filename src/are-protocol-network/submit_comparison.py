@@ -1,0 +1,91 @@
+import argparse
+import csv
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+NETWORK = Path(__file__).resolve().parent
+ROOT = NETWORK.parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from comparison_fixtures import fixture_path
+
+
+SIZES = (8, 16, 32, 64, 128, 256, 512, 1024)
+WORKLOADS = (
+    ("gausssum", 0, ()),
+    ("selection", 8, ()),
+    ("distinct", 0, ("bitonic_sort",)),
+    ("distinct", 0, ("byte_presence",)),
+    ("lcb", 2, ()),
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Submit one Phoenix job per ARE workload and client count.")
+    parser.add_argument("--account")
+    args = parser.parse_args()
+    os.chdir(NETWORK)
+    fixtures = ROOT / "benchmark-inputs" / "shepherd-v1"
+    subprocess.run([sys.executable, ROOT / "scripts/comparison_fixtures.py", "--out", fixtures,
+                    "--reuse", "--workloads", "gausssum", "selection", "distinct", "lcb",
+                    "--clients", *map(str, SIZES), "--repetitions", "1", "--candidates", "8",
+                    "--lcb-dimension", "2", "--bit-width", "8", "--noise-owner", "0"], check=True)
+    jobs = Path("benchmark/phoenix/five-paired.tsv")
+    jobs.parent.mkdir(parents=True, exist_ok=True)
+    Path("logs").mkdir(exist_ok=True)
+    allocation = ["--partition=cpu-large", "--nodes=1", "--ntasks=1"]
+    if args.account:
+        allocation.extend(["--account", args.account])
+    env = dict(os.environ, SHARES="184", OMP_NUM_THREADS="1", ARE_TIMEOUT_SECONDS=str(48 * 3600))
+    with jobs.open("a+", newline="") as ledger:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        ledger.seek(0)
+        submitted = {row["case"] for row in csv.DictReader(ledger, delimiter="\t")}
+        writer = csv.writer(ledger, delimiter="\t", lineterminator="\n")
+        if ledger.tell() == 0:
+            writer.writerow(("case", "clients", "fixture", "partition", "memory_GiB", "job_id"))
+            ledger.flush()
+        if len(submitted) == len(SIZES) * len(WORKLOADS):
+            print(f"All 40 job IDs are already recorded in {jobs}.")
+            return 0
+        active = subprocess.check_output(["squeue", "--me", "--array", "--noheader", "--format=%i"], text=True)
+        slots = max(0, 50 - len(active.splitlines()))
+        if not slots:
+            print("50 jobs are already in the queue. Run the same command after a slot opens.")
+            return 1
+        port = 26000
+        for n in SIZES:
+            for workload, dimension, method in WORKLOADS:
+                base_port = port
+                port += 2 * n + 1
+                case = "-".join((workload, *method, f"n{n}"))
+                if case in submitted:
+                    continue
+                if slots == 0:
+                    break
+                fixture = fixture_path(fixtures, workload, n, dimension, 1)
+                result = subprocess.run(["sbatch", "--parsable", "--export=ALL", *allocation, "--cpus-per-task=12",
+                                         "--mem=768G", "--time=48:00:00", f"--job-name=are-{case}",
+                                         "exp.slurm", "--fixture", fixture, "both", str(base_port), *method],
+                                        env=env, capture_output=True, text=True)
+                if result.returncode:
+                    print(f"{case}: {result.stderr.strip()}", file=sys.stderr, flush=True)
+                    continue
+                job = result.stdout.strip().split(";")[0]
+                if not job.isdecimal():
+                    raise RuntimeError(f"Check squeue for are-{case}; sbatch returned {result.stdout!r}")
+                writer.writerow((case, n, fixture.name, "both", 768, job))
+                ledger.flush()
+                os.fsync(ledger.fileno())
+                slots -= 1
+                submitted.add(case)
+                print(f"{case}: {job}", flush=True)
+        print(f"{len(submitted)}/40 recorded in {jobs}. Repeat the command to submit outstanding cases.")
+        return int(len(submitted) != 40)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
