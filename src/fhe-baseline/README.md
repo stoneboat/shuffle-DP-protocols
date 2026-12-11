@@ -1,6 +1,6 @@
 # CPU FHE baseline for Balanced ARE
 
-This Rust package benchmarks one encrypted selection or distinct-elements computation under a common TFHE-rs key. It runs the roles in one Linux process. The measured data, security scope, and feasibility conclusion are in [PREFLIGHT.md](PREFLIGHT.md).
+This Rust package runs Gaussian sum, selection, distinct counting (bitonic sort or byte presence), and LCB using the same private comparison fixtures as network ARE and Semi2k. Each client encrypts one upload under a common TFHE public key. The evaluator computes on ciphertexts and a designated key holder decrypts the final release. All three roles run in one Linux benchmark process. The archived selection and pairwise-distinct measurements are in [PREFLIGHT.md](PREFLIGHT.md).
 
 ## Build on PACE
 
@@ -18,8 +18,8 @@ curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
   https://sh.rustup.rs -o "$CARGO_HOME/rustup-init.sh"
 sh "$CARGO_HOME/rustup-init.sh" -y --profile minimal \
   --no-modify-path --default-toolchain 1.91.1
-taskset -c 0-11 cargo build --locked --release
-taskset -c 0-11 cargo test --locked --release -- --test-threads=1
+cargo build --locked --release
+cargo test --locked --release -- --test-threads=1
 ```
 
 The measured node exposed 24 physical cores. CPUs 0–11 belong to one socket. Substitute 12 permitted CPU IDs if the allocation uses another affinity mask. The executable caps the Rayon pool at the lesser of 12 threads and the available affinity. Cargo uses the committed lockfile.
@@ -41,10 +41,25 @@ taskset -c 0-11 "$binary" "$run_root/distinct" distinct 8
 For the three-way experiment, pass the [shared fixtures](../../README.md#shared-inputs-for-are-mpc-and-fhe) to the release binary.
 
 ```bash
-taskset -c 0-11 "$binary" "$run_root/shared" fixtures "$fixtures"/selection-*.txt "$fixtures"/distinct-*.txt
+fixtures="$(cd ../../benchmark-inputs/shepherd-v1 && pwd)"
+"$binary" "$run_root/shared" fixtures \
+    "$fixtures/selection-n8-d8-r01.txt" "$fixtures/distinct-n8-r01.txt" \
+    "$fixtures/gausssum-n8-r01.txt" "$fixtures/lcb-n8-d2-discrete-v3-r01.txt"
 ```
 
-The designated holder packs the encrypted noise into its single upload. The evaluator adds encrypted unsigned Gumbel codes before argmax, or sign-extends and adds the encrypted Laplace code before releasing distinct count. It accepts binary selection vectors, widens selection sums before eight-bit overflow at 256 clients, and supports selection fixture sizes up to 768 clients with 10-bit noisy scores. Distinct counting still uses one comparison per pair. Start with 32 clients and pilot 64 before a larger distinct sweep. The CSV includes `fixture_id`, `upload_bytes_total` and `upload_bytes_max` to account for the larger noise-owner upload.
+Generate missing fixtures once with `scripts/comparison_fixtures.py --reuse` as described in the repository README. The fixture runner evaluates each distinct fixture twice and records `distinct_circuit`. To run a single method, use `OUTPUT --distinct-method bitonic_sort fixtures FILE` or substitute `byte_presence`. The original small public-noise preflight commands default to bitonic sort. Selection widens scores to handle 1,024 clients and 255 possible units of noise without overflow.
+
+On Phoenix, build on a compatible compute node. If the Cargo target is node-local, copy the resulting executable to shared project storage before submitting. From `src/fhe-baseline`:
+
+```bash
+mkdir -p target/release
+# For the node-local CARGO_TARGET_DIR in the build example above
+install -m 755 "$CARGO_TARGET_DIR/release/fhe-baseline" target/release/fhe-baseline
+sbatch -A gts-vzikas3 -p cpu-medium --qos=inferno exp.slurm \
+    "$fixtures/selection-n8-d8-r01.txt" "$fixtures/distinct-n8-r01.txt"
+```
+
+The job uses one node, 12 CPUs and one fresh key setup for the supplied files. Set `TFHE_BIN` to use a different shared binary or `TFHE_DISTINCT_METHOD` to select a single distinct method. For the shepherd comparison use the same fixture files on all three backends. Record the CPU model, thread count and encryption/partition or distinct method when reporting results.
 
 Open `visualize.ipynb` in a Jupyter kernel with pandas and matplotlib. By default it reads the committed CSVs and writes `benchmark/fig/preflight.png`. With the existing PACE analysis kernel, this command plots a fresh run into the same temporary experiment directory.
 
@@ -59,13 +74,15 @@ taskset -c 0 env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MPLBACKEND=Agg \
 
 ## Roles and workload definitions
 
-- **Key holder.** Generates the secret key, a compressed compact public key for clients and a compressed evaluation key for the evaluator. The evaluator installs the decompressed server key. Only the final encrypted index or signed count goes to the key holder for decryption.
-- **Client.** Encrypts one ballot or byte using the common compact public key and sends one packed list. A ballot contains one Boolean per candidate and exactly one positive vote. Client-side validation is for honest inputs. The benchmark assumes an honest evaluator and clients and uses single-process role separation.
-- **Evaluator.** Deserializes and expands each list, runs the native TFHE-rs integer workload, and serializes a single output ciphertext. The evaluator function takes submissions and fixed noise, with no secret key or plaintext votes. Packing applies to uploads. The final ciphertext uses ordinary bincode serialization.
-- **Selection.** Sum each column of encrypted votes, widen the count before adding each eight-bit biased noise code, then compare and conditionally update the winning index. Strict greater-than keeps the lowest index on ties. The reference ARE sampler uses Gumbel scale 2 at ε = 1, adds 128, rounds and clips to [0, 255]. Fixtures use the first D codes of `[129, 127, 130, 126, 128, 128, 129, 131]`. The output is a zero-based index carried in a native encrypted byte. [ARE circuit](../are-protocol/circuits/build_dp_selection.h) · [ARE sampler](../are-protocol-network/evaluator.cpp)
-- **Distinct elements.** Each client contributes an unsigned byte. For each position after the first, use encrypted equality against every predecessor, OR the matches, and sum the indicators for a first occurrence. This takes n(n−1)/2 comparisons with a data-independent schedule. It is intended for small n. Add the signed noise and return a single encrypted 16-bit count, including negative results. ARE samples unit-scale Laplace noise at ε = 1, rounds and clips to [−128, 127], then encodes it in two’s complement. Its sort circuit emits `(distinct − 1) + z` in two’s complement. Decode that signed result and add `1` to match the encrypted application release. The FHE fixture uses z = −4. [ARE sort circuit](../are-protocol/circuits/build_distinct_elements.h) · [ARE benchmark sampler](../are-protocol-network/setup.cpp)
+- **Key holder.** Generates a secret key, a compressed compact public key for clients, and a compressed evaluation key for the server. It receives the encrypted final release and decrypts it. This models one designated non-colluding key holder. Threshold key generation and partial decryptions would require a different implementation.
+- **Client.** Encrypts one packed list containing its data and any noise it owns. The shared-fixture generator draws the noise once so all backends can replay identical inputs. The trusted harness reads the fixture outside the online timer. Client functions see their row and their assigned noise. A deployment must keep client inputs and the shared test files private from the evaluator and key holder.
+- **Evaluator.** Expands the compact lists, computes with the server key, and sends the encrypted output to the key holder. LCB sends all authorized prefix ciphertexts in one serialized vector. The evaluator uses public dimensions and the noise ownership rule. All shared-fixture noise enters through encrypted uploads.
+- **Selection.** Add encrypted biased Gumbel codes to the binary column counts and release the lowest index on a tie. Shared fixtures accept any binary vote vector. The deterministic preflight uses one-hot ballots and public offsets.
+- **Distinct.** Bitonic sort counts changes between adjacent sorted bytes. Byte presence sets a bit for each occupied value in the 256-value domain and counts the set bits. Both accept one encrypted byte per client, add the designated holder’s signed eight-bit noise and release the same signed count. The archived pairwise timings describe the earlier algorithm.
+- **Gaussian sum.** Sum the unsigned client values, add the designated holder’s encrypted signed Gaussian draw, and clamp the encrypted total to `[0, N × (2^K − 1)]` before release. Intermediate precision covers twice the maximum noiseless sum.
+- **LCB.** Each round uploads its `d + d²` unsigned coordinates and one signed Fenwick-node noise draw per coordinate. Each released prefix includes precisely the noise from its Fenwick cover. The evaluator performs the signed modular reduction at the fixture’s release width before handing any ciphertext to the key holder. The v3 fixture records this width. The reader also handles archived v1 and v2 fixtures. TFHE uses native signed 16-, 32-, or 64-bit storage for these computations. A 22-bit release uses 32-bit storage and exposes only its sign-extended 22-bit value.
 
-The original preflight commands use public deterministic offsets. The shared-fixture command times encryption, expansion and encrypted arithmetic on the noise. The key holder still performs ordinary final decryption in the single-process harness. A deployment that requires hiding intermediate information from the decryptor needs a justified output-sanitization and decryption protocol. [Preflight security scope](PREFLIGHT.md#security-and-remaining-work)
+The single-process harness measures serialized payloads and cryptographic work. A deployed service needs authenticated transport and an authorized output-decryption policy. The existing caveat about circuit privacy of evaluated ciphertexts applies to every workload. [Preflight security scope](PREFLIGHT.md#security-and-remaining-work)
 
 ## Parameters and measurements
 
@@ -73,9 +90,11 @@ TFHE-rs **1.4.3** uses its CPU integer backend with versioned V1_4 parameter ali
 
 `setup.csv` records separate secret/public/evaluation key generation times, serialization and key loading time, total setup, thread count, compressed key bytes, and process peak RSS. One key setup serves all cases in a process.
 
-`preflight.csv` records one row per checked case. `input_bits` is the ballot width or the distinct input width. Client time includes local validation, packed public-key encryption, and serialization. `eval_s` includes input deserialization, expansion, encrypted computation, and output serialization. `decrypt_s` includes output deserialization and decryption. All clients run sequentially in the harness, so `online_s` covers their cumulative work plus evaluation and decryption. Setup, warm-up, fixture creation, reference computation, and CSV writing occur outside this interval.
+`preflight.csv` records one row per checked case. `input_bits` counts each client’s data bits before noise. Scalar releases are integers and LCB releases are quoted JSON arrays in round and coordinate order. Client time includes local validation, packed public-key encryption, and serialization. `eval_s` includes input deserialization, expansion, encrypted computation, and output serialization. `decrypt_s` includes output deserialization and decryption. All clients run sequentially in the harness, so `online_s` covers their cumulative work plus evaluation and decryption. Setup, warm-up, fixture creation, reference computation, and CSV writing occur outside this interval.
 
-Upload, output and key sizes are actual lengths of serialized buffers. `upload_bytes_per_client` gives the size for a data-only holder. `upload_bytes_total` includes the holder that also supplies noise. Transport headers, network latency, key distribution fan-out and bandwidth are outside these measurements. Linux `VmHWM` is cumulative for the complete process, including setup and earlier cases.
+`clients.csv` records encryption time, upload bytes and the number of noise words for each holder. `online_payload_bytes` sums all client uploads and the evaluator-to-key-holder release. Setup key sizes are separate. Transport time is outside this single-host measurement.
+
+Upload, output and key sizes are actual lengths of serialized buffers. `upload_bytes_per_client` gives the ordinary holder’s upload size. For LCB each such upload includes that round’s noise. `upload_bytes_total` includes the holder that also supplies noise. Transport headers, network latency, key distribution fan-out and bandwidth are outside these measurements. Linux `VmHWM` is cumulative for the complete process, including setup and earlier cases.
 
 ## Optional check against the original ARE circuits
 

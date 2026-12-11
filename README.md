@@ -63,7 +63,7 @@ For the definitions of gate, wire and fan-out counts, see [CIRCUIT_STATS.md](src
 
 ### Shared inputs for ARE, MPC and FHE
 
-Generate one private fixture per workload, size and repetition. Each file stores the synthetic client rows, sampled noise, designated noise owner for single-holder backends and expected release. Selection uses biased Gumbel codes and distinct counting uses signed Laplace codes. Gaussian sum uses ARE’s calibrated discrete Gaussian sampler. LCB uses one independent discrete Laplace draw per Fenwick node and coordinate, with one round per client. New LCB fixtures record the release width in the header and use `-discrete-v3-` in the filename. The readers also accept older discrete and clipped fixtures. ARE and MPC accept all four workloads. The current FHE runner accepts selection and distinct. Use the same files across backends and match results by `fixture_id`.
+Generate one private fixture per workload, size and repetition. Each file stores the synthetic client rows, sampled noise, designated noise owner for single-holder backends and expected release. Selection uses biased Gumbel codes and distinct counting uses signed Laplace codes. Gaussian sum uses ARE’s calibrated discrete Gaussian sampler. LCB uses one independent discrete Laplace draw per Fenwick node and coordinate, with one round per client. New LCB fixtures record the release width in the header and use `-discrete-v3-` in the filename. The readers also accept older discrete and clipped fixtures. ARE, MPC and TFHE accept all four shared workloads. The TFHE fixture runner evaluates both bitonic sort and byte presence for distinct count by default. Use the same files across backends and match results by `fixture_id` and, for distinct, `distinct_circuit`. The TFHE build, per-holder measurements and single-job Phoenix command are in the [FHE baseline guide](src/fhe-baseline/README.md).
 
 The Python samplers live in [fixtures/noise.py](scripts/fixtures/noise.py), and the fixture reader and generator live in [fixtures/comparison.py](scripts/fixtures/comparison.py). Live MPC holders call the same Python LCB sampler with private randomness. ARE uses the C++ samplers in [noise.h](src/are-protocol/noise.h). Its network client encodes the draws it owns in [client_noise.h](src/are-protocol-network/client_noise.h).
 
@@ -85,8 +85,15 @@ for n in 8 16 32 64; do
 done
 port=24000
 for fixture in "${cases[@]}"; do
-    sbatch -A ACCOUNT --cpus-per-task=12 exp.slurm --fixture "$fixture" min_max_in "$port"
-    port=$((port + 256))
+    if [[ ${fixture##*/} == distinct-* ]]; then
+        for method in bitonic_sort byte_presence; do
+            sbatch -A ACCOUNT --cpus-per-task=12 exp.slurm --fixture "$fixture" min_max_in "$port" "$method"
+            port=$((port + 256))
+        done
+    else
+        sbatch -A ACCOUNT --cpus-per-task=12 exp.slurm --fixture "$fixture" min_max_in "$port"
+        port=$((port + 256))
+    fi
 done
 
 cd "$repo/src/fhe-baseline"
@@ -107,7 +114,7 @@ For the paper's distinct-count comparison, network ARE defaults to the original 
 
 Setup builds the circuit before assigning gates to clients. At a given size, use the same fixture, share count and circuit in both partitions. To pin sorting explicitly for a shared-fixture sweep, set `ARE_DISTINCT_METHOD=bitonic_sort`. Check the `distinct_circuit` column of each run's `online.csv`, including previously generated results.
 
-The optional ARE `byte_presence` circuit checks which of the 256 possible eight-bit values occur and releases the same noisy count. The MPC distinct benchmark runs both `bitonic_sort` and `byte_presence` for each fixture and records the method in `distinct_circuit`. It is available through an explicit `--distinct-method` in setup or `--fixture-distinct-method` in the fixture runner. At 1,024 clients, eight-bit inputs, 184 shares and `min_max_in`, the estimated common-key ciphertext payload is 1,508.73 GiB for bitonic and 279.38 GiB for byte presence. These sizes exclude framing and allocator overhead. The current shuffler retains the entire batch in memory.
+The optional ARE `byte_presence` circuit checks which of the 256 possible eight-bit values occur and releases the same noisy count. Each of the MPC and TFHE distinct benchmarks runs both `bitonic_sort` and `byte_presence` for each fixture and records the method in `distinct_circuit`. It is available through an explicit `--distinct-method` in setup or `--fixture-distinct-method` in the fixture runner. At 1,024 clients, eight-bit inputs, 184 shares and `min_max_in`, the estimated common-key ciphertext payload is 1,508.73 GiB for bitonic and 279.38 GiB for byte presence. These sizes exclude framing and allocator overhead. The current shuffler retains the entire batch in memory.
 
 For LCB, both network ARE partitions use the same Fenwick tree and the same raw signed node draws. With one round per client, client `t` supplies its data and its node noise for each of the `d + d²` coordinates. At 1,024 rounds, dimension two and eight data bits, every client has 48 data wires and 132 noise wires (six 22-bit words). The circuit computes each interval sum and adds that node’s noise. To release prefix `t`, the evaluator adds the noisy node to the prefix at `t & (t-1)`, starting from prefix zero. Each noisy node is also the difference of those two released prefixes. This equivalence assumes that the evaluator may see the complete prefix sequence. A client that sees the releases and knows its node noise can recover that node’s exact interval sum. The usual comparison assumes private noise and an evaluator that does not collude with its holders.
 
@@ -117,7 +124,7 @@ Each client samples with private random bits and integer arithmetic. Both backen
 
 Fresh network setups use `fenwick_nodes` for input widths of 1–30 bits. The `lcb_circuit` field in `online.csv` identifies this circuit and the older `noisy_increments` and `fenwick` circuits when replaying saved setups. Use the ownership map generated for the new run. Live LCB sampling checks that each round has a different holder and that the holder owns all its data and node noise. For a partition comparison, report the maximum per-client compute time and wire upload alongside the median, using the same fixture and circuit in both arms. The network `unbal` partition puts the garbling on one client and uses the same masked-share implementation as `min_max_in`.
 
-Treat the fixtures as private benchmark data. The trusted harness sees the synthetic rows and node draws. ARE and MPC distribute the same saved LCB draws by round for comparisons. Live ARE and standalone MPC sample on each holder before submission. The analyzer must have no access to private draws, seeds, or fixture files. MPC assumes two non-colluding servers. For other workloads, the designated holder supplies the noise through the corresponding ARE input wires, MPC shares or FHE ciphertexts. Sampling precedes timing and each run uses fresh protocol randomness. A deployment needs a privacy analysis for its finite-precision mechanism and the information visible to each party.
+Treat the fixtures as private benchmark data. The trusted harness sees the synthetic rows and node draws. ARE, MPC and TFHE distribute the same saved LCB draws by round for comparisons. Live ARE and standalone MPC sample on each holder before submission. The analyzer must have no access to private draws, seeds, or fixture files. MPC assumes two non-colluding servers. For other workloads, the designated holder supplies the noise through the corresponding ARE input wires, MPC shares or FHE ciphertexts. Sampling precedes timing and each run uses fresh protocol randomness. A deployment needs a privacy analysis for its finite-precision mechanism and the information visible to each party.
 
 ### ARE network benchmarks
 

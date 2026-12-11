@@ -1,8 +1,8 @@
 use tfhe::prelude::*;
-use tfhe::{FheUint10, FheUint8};
+use tfhe::{FheUint, FheUint8, FheUintId};
 
 // A one-hot vote per client and public, fixed eight-bit *biased* Gumbel inputs.
-pub fn fixture(clients: usize, candidates: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+pub fn fixture(clients: usize, candidates: usize) -> (Vec<Vec<u32>>, Vec<i64>) {
     assert!((1..=255).contains(&clients) && (2..=8).contains(&candidates));
     let choices = [3, 1, 2, 1, 7, 6, 5, 1, 4, 1, 3, 2, 6, 0, 0, 7];
     let votes = (0..clients)
@@ -16,31 +16,34 @@ pub fn fixture(clients: usize, candidates: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     (votes, noise)
 }
 
-pub fn reference(votes: &[Vec<u8>], noise: &[u8]) -> u8 {
-    let mut scores: Vec<u16> = noise.iter().copied().map(u16::from).collect();
+pub fn reference(votes: &[Vec<u32>], noise: &[i64]) -> u8 {
+    let mut scores = noise.to_vec();
     for vote in votes {
         assert_eq!(vote.len(), scores.len());
         for (score, &bit) in scores.iter_mut().zip(vote) {
-            *score += u16::from(bit);
+            *score += i64::from(bit);
         }
     }
     let maximum = scores.iter().max().expect("at least one candidate");
     scores.iter().position(|x| x == maximum).unwrap() as u8
 }
 
-pub fn evaluate(
+pub fn evaluate<Id: FheUintId>(
     votes: &[Vec<FheUint8>],
     candidates: usize,
-    add_noise: impl Fn(usize, FheUint10) -> FheUint10,
+    add_noise: impl Fn(usize, FheUint<Id>) -> FheUint<Id>,
 ) -> FheUint8 {
-    assert!((1..=768).contains(&votes.len()) && (2..=256).contains(&candidates));
+    assert!(!votes.is_empty() && (2..=256).contains(&candidates));
     assert!(votes.iter().all(|vote| vote.len() == candidates));
     let score = |j: usize| {
         let count = if votes.len() <= 255 {
             let narrow: FheUint8 = votes.iter().map(|vote| &vote[j]).sum();
-            FheUint10::cast_from(narrow)
+            FheUint::<Id>::cast_from(narrow)
         } else {
-            let wide: Vec<_> = votes.iter().map(|vote| FheUint10::cast_from(vote[j].clone())).collect();
+            let wide: Vec<_> = votes
+                .iter()
+                .map(|vote| FheUint::<Id>::cast_from(vote[j].clone()))
+                .collect();
             wide.iter().sum()
         };
         add_noise(j, count)

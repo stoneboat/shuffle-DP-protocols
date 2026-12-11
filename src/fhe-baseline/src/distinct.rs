@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use tfhe::prelude::*;
-use tfhe::{FheInt16, FheUint8};
+use tfhe::{FheInt16, FheUint16, FheUint8};
 
 pub fn fixture(clients: usize) -> (Vec<u8>, i8) {
     assert!((2..=255).contains(&clients));
@@ -18,22 +18,78 @@ pub fn reference(values: &[u8], noise: i8) -> i16 {
     unique as i16 + i16::from(noise)
 }
 
-pub fn count(values: &[FheUint8]) -> FheInt16 {
-    assert!(values.len() >= 2);
-    // For small batches, compare each element to all its predecessors.
-    // The schedule depends only on the public length, and no sort or 256-bin
-    // encrypted histogram is required. The first element always contributes 1.
-    let additional: FheUint8 = (1..values.len())
-        .map(|i| {
-            let seen = values[..i]
+#[derive(Clone, Copy)]
+pub enum Method {
+    Bitonic,
+    BytePresence,
+}
+
+impl Method {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bitonic => "bitonic_sort",
+            Self::BytePresence => "byte_presence",
+        }
+    }
+}
+
+pub fn count(mut values: Vec<FheUint8>, method: Method) -> FheInt16 {
+    match method {
+        Method::Bitonic => {
+            // Repeating the last value preserves the count for odd-sized preflights.
+            values.resize(
+                values.len().next_power_of_two(),
+                values.last().unwrap().clone(),
+            );
+            let mut span = 2;
+            while span <= values.len() {
+                let mut stride = span / 2;
+                while stride > 0 {
+                    for i in 0..values.len() {
+                        let j = i ^ stride;
+                        if j <= i {
+                            continue;
+                        }
+                        let a = &values[i];
+                        let b = &values[j];
+                        let swap = if i & span == 0 { a.gt(b) } else { a.lt(b) };
+                        let left = swap.if_then_else(b, a);
+                        let right = swap.if_then_else(a, b);
+                        values[i] = left;
+                        values[j] = right;
+                    }
+                    stride /= 2;
+                }
+                span *= 2;
+            }
+            let changes: Vec<_> = values
+                .windows(2)
+                .map(|w| FheUint8::cast_from(w[0].ne(&w[1])))
+                .collect();
+            // At most 255 adjacent changes among unsigned bytes.
+            let additional: FheUint8 = changes.iter().sum();
+            FheInt16::cast_from(additional) + 1i16
+        }
+        Method::BytePresence => {
+            // The high nibble chooses one of 16 masks. The low nibble sets
+            // one of its 16 bits. Both methods take one encrypted data byte per client.
+            let zero = FheUint16::encrypt_trivial(0u16);
+            let one = FheUint16::encrypt_trivial(1u16);
+            let mut masks = vec![zero.clone(); 16];
+            for value in values {
+                let high = &value >> 4u8;
+                let bit = &one << (&value & 15u8);
+                for (bucket, mask) in masks.iter_mut().enumerate() {
+                    *mask |= high.eq(bucket as u8).if_then_else(&bit, &zero);
+                }
+            }
+            let counts: Vec<_> = masks
                 .iter()
-                .map(|prev| values[i].eq(prev))
-                .reduce(|a, b| a | b)
-                .unwrap();
-            FheUint8::cast_from(!seen)
-        })
-        .sum();
-    FheInt16::cast_from(additional) + 1i16
+                .map(|mask| FheInt16::cast_from(mask.count_ones()))
+                .collect();
+            counts.iter().sum()
+        }
+    }
 }
 
 #[cfg(test)]
