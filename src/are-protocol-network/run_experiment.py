@@ -46,6 +46,7 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
     egress = int(relay["egress_wire_bytes"])
     row = {
         "circuit": circuit, "clients": n, "bit_width": width, "partition": partition,
+        "share_encryption": evaluator["share_encryption"],
         "online_wall_seconds": online["wall_seconds"],
         "relay_ingress_s": relay["ingress_s"], "relay_permute_s": relay["permute_s"],
         "evaluator_decrypt_s": evaluator["decrypt_s"],
@@ -94,8 +95,8 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
         for i, role in enumerate(client_roles):
             header, values = (sync / f"{role}.csv").read_text().splitlines()
             if i == 0:
-                file.write(header + "\n")
-            file.write(values + "\n")
+                file.write(header + ",share_encryption\n")
+            file.write(values + "," + row["share_encryption"] + "\n")
     for line in outputs:
         print(line, flush=True)
 
@@ -108,7 +109,8 @@ def run(args, fixture=None):
         raise FileExistsError(csv_path)
     setup = args.setup_dir.resolve() if args.setup_dir else out / "setup"
     if not args.setup_dir:
-        command = [args.bin_dir / "setup", "--out", setup, *args.setup_options]
+        command = [args.bin_dir / "setup", "--out", setup,
+                   "--share-encryption", args.share_encryption or "common-key", *args.setup_options]
         if not args.inputs_dir:
             command.append("--benchmark-fixture")
         with (out / "setup.log").open("x") as log:
@@ -119,6 +121,16 @@ def run(args, fixture=None):
             writer.writerow(["setup_wall_seconds"])
             writer.writerow([setup_metrics["wall_seconds"]])
     public = setup / "public"
+    mode_file = public / "share-encryption.txt"
+    if mode_file.is_file():
+        encryption = mode_file.read_text().strip()
+    elif (public / "key.bin").is_file():
+        encryption = "sealed-box"
+    else:
+        raise ValueError("Missing share encryption setup")
+    if encryption not in ("common-key", "sealed-box") or (
+            args.share_encryption and encryption != args.share_encryption):
+        raise ValueError(f"Unexpected share encryption mode in setup: {encryption!r}")
     n = int((public / "experiment.txt").read_text().split()[0])
     if not 1 <= args.port <= 65535 or not 1 <= n <= (65535 - args.port) // 2:
         raise ValueError("Client and shuffler ports exceed the TCP port range")
@@ -137,10 +149,21 @@ def run(args, fixture=None):
                        "--id", str(c), "--input-file", bits, "-q"]
     env = dict(os.environ, ARE_BENCHMARK_SYNC=str(sync))
     children = {}
+    key_holders = {"analyzer", *client_roles}
+    session_key = os.urandom(32) if encryption == "common-key" else None
     try:
         for role, command in roles.items():
+            needs_key = session_key is not None and role in key_holders
+            if needs_key:
+                command.extend(["--session-key-file", "-"])
             with (out / f"{role}.log").open("x") as log:
-                children[role] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                         stdin=subprocess.PIPE if needs_key else subprocess.DEVNULL)
+            children[role] = child
+            if needs_key:
+                with child.stdin as pipe:
+                    pipe.write(session_key)
+        del session_key
         deadline = time.monotonic() + args.timeout
         ready = [sync / f"{role}.ready" for role in ["evaluator", *client_roles]]
         wait_until(lambda: all(path.is_file() for path in ready), children, deadline)
@@ -168,6 +191,9 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parent / "bin")
     parser.add_argument("--setup-dir", type=Path, help="reuse files produced by bin/setup")
+    parser.add_argument("--share-encryption", choices=("common-key", "sealed-box"),
+                        default=os.environ.get("ARE_SHARE_ENCRYPTION"),
+                        help="fresh setups default to common-key, saved setups use their recorded mode")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--inputs-dir", type=Path, help="one client-N.txt file per client")
     inputs.add_argument("--fixture", type=Path, help="shared comparison fixture")

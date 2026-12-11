@@ -2,6 +2,7 @@
 #include "lcb_increments.h"
 #include "gc_protocol.h"
 #include "client_noise.h"
+#include "share_keys.h"
 #include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
 #include <cstring>
@@ -15,6 +16,7 @@ struct ClientArgs {
     int base_port = 12345;
     int client_id = 0;
     std::filesystem::path setup;
+    std::filesystem::path session_key;
     std::filesystem::path input_file;
     std::string relay_host;
     std::string input_bits;
@@ -29,6 +31,7 @@ static ClientArgs parseArgs(int argc, char** argv) {
         else if ((arg == "--port" || arg == "-p") && i+1 < argc) a.base_port = atoi(argv[++i]);
         else if ((arg == "--id" || arg == "-i") && i+1 < argc) a.client_id = atoi(argv[++i]);
         else if (arg == "--setup" && i+1 < argc) a.setup = argv[++i];
+        else if (arg == "--session-key-file" && i+1 < argc) a.session_key = argv[++i];
         else if (arg == "--input-file" && i+1 < argc) a.input_file = argv[++i];
         else if (arg == "--relay-host" && i+1 < argc) a.relay_host = argv[++i];
         else if (arg == "--input" && i+1 < argc) a.input_bits = argv[++i];
@@ -121,12 +124,12 @@ int main(int argc, char** argv) try {
     if (args.input_bits.size() + extra_bits != pi.owned_inputs.size()
         || args.input_bits.find_first_not_of("01") != std::string::npos)
         throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
-    secure_shuffler::PublicKey key;
-    SetupFile key_file(args.setup / "key.bin", std::ios::in);
-    key_file.recv_data(key.data(), key.size());
+    const auto cipher = share_keys::readMode(args.setup) == share_keys::Mode::common_key
+        ? secure_shuffler::Client(share_keys::readSessionKey(args.session_key))
+        : secure_shuffler::Client(share_keys::readPublicKey(args.setup, args.session_key));
     auto connection = std::make_unique<emp::NetIO>(args.host.c_str(), args.base_port + c, true);
     auto* io = connection.get();
-    secure_shuffler::integration::ClientShareSender relay(key, args.relay_host.c_str(), args.base_port + pi.num_clients + c);
+    secure_shuffler::integration::ClientShareSender relay(cipher, args.relay_host.c_str(), args.base_port + pi.num_clients + c);
     if (args.verbose) {
         std::cout << "[Client " << c << "] Partition: ";
         std::cout << "owned inputs=" << pi.owned_inputs.size() << "  garbled inputs=" << pi.garbled_inputs.size();

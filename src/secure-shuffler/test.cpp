@@ -78,6 +78,37 @@ void test_rejection() {
           "Valid decryption failed after rejection of a malformed envelope");
 }
 
+void test_common_key() {
+    secure_shuffler::detail::initialize_sodium();
+    secure_shuffler::SessionKey key, other;
+    crypto_aead_xchacha20poly1305_ietf_keygen(key.bytes.data());
+    crypto_aead_xchacha20poly1305_ietf_keygen(other.bytes.data());
+    Client alice(key), bob(key);
+    Analyzer analyzer(key), wrong_session(other);
+    for (const auto& message : {Bytes{}, binary_message(42)}) {
+        const auto first = alice.encrypt(message);
+        const auto second = alice.encrypt(message);
+        const auto third = bob.encrypt(message);
+        check(first.size() == message.size() + 24 + 16, "Wrong common-key envelope size");
+        std::set<Bytes> nonces;
+        Shuffler shuffler;
+        for (const auto& record : {first, second, third}) {
+            nonces.emplace(record.begin(), record.begin() + 24);
+            shuffler.submit(record);
+        }
+        check(nonces.size() == 3, "Repeated common-key nonce");
+        for (const auto& record : shuffler.flush())
+            check(analyzer.decrypt(record) == message, "Common-key shuffle round trip failed");
+        expect_rejection(wrong_session, first, "Accepted a different session key");
+        for (std::size_t offset : {std::size_t(0), std::size_t(24), first.size() - 1}) {
+            auto damaged = first;
+            damaged[offset] ^= 1;
+            expect_rejection(analyzer, damaged, "Accepted a modified nonce, ciphertext, or tag");
+        }
+        expect_rejection(analyzer, Bytes(first.begin(), first.end() - 1), "Accepted a truncated record");
+    }
+}
+
 // Exhaust all legal draws for three elements. Identity is one valid outcome.
 void test_three_element_permutations() {
     const std::vector<Bytes> input = {{0}, {1}, {2}};
@@ -151,6 +182,7 @@ int main() {
     try {
         test_encryption();
         test_rejection();
+        test_common_key();
         test_three_element_permutations();
         test_wide_shuffle_indices();
         test_batches();

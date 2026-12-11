@@ -78,6 +78,7 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
             raise ValueError(f"Wrong input or boundary count for one garbler; see {case_dir}")
     ingress = sum(int(c["relay_wire_bytes"]) for c in clients)
     egress = int(r["egress_wire_bytes"])
+    record_size = {"common-key": 82, "sealed-box": 90}[a["share_encryption"]]
     if (inputs + boundaries != nr or inputs % (16 * 6 * SHARES) or
             ingress != int(r["ingress_wire_bytes"]) or ingress != payload + 4 * (nr + n) or
             egress != payload + 4 * (nr + 1) or
@@ -85,9 +86,9 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
             int(r["payload_bytes"]) != payload or int(a["payload_bytes"]) != payload or
             boundaries < 0 or boundaries % (32 * 7 * SHARES) or
             (partition == "topo_bal" and boundaries == 0) or
-            payload != nr * 90):
+            payload != nr * record_size):
         raise ValueError(f"Share counts or byte totals disagree; see {case_dir}")
-    return dict(clients=n, partition=partition, k=K, requested_noise_bits=NB,
+    return dict(clients=n, partition=partition, share_encryption=a["share_encryption"], k=K, requested_noise_bits=NB,
                 effective_noise_bits=len(owners)-n*K-1, fixed_noise=noise, shares=SHARES,
                 omp_threads_per_client=omp, expected=expected, decoded=decoded,
                 decoded_lsb_first=output, input_records=inputs, boundary_records=boundaries,

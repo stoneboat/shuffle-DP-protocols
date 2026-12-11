@@ -57,8 +57,8 @@ public:
             uint32_t length;
             relay.recv_data(&length, sizeof(length));
             if (length == 0) break;
-            if (length != sizeof(masked_aggregation::Share) + crypto_box_SEALBYTES)
-                throw std::runtime_error("Unexpected sealed share length");
+            if (length != sizeof(masked_aggregation::Share) + analyzer.overhead())
+                throw std::runtime_error("Unexpected encrypted share length");
             secure_shuffler::Bytes sealed(length), plain;
             relay.recv_data(sealed.data(), length);
             {

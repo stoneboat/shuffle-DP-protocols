@@ -42,6 +42,7 @@ HEADERS = net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h 
           $(ARE_DIR)/circuits/build_distinct_elements_histogram.h
 
 SHUFFLER_HEADERS = $(SHUFFLER_DIR)/crypto.h $(SHUFFLER_DIR)/shuffler.h
+SHARE_KEYS = share_keys.h $(SHUFFLER_HEADERS)
 TARGETS = setup evaluator client relay gen_tables
 BIN_TARGETS = $(addprefix $(BIN_DIR)/,$(TARGETS))
 
@@ -50,13 +51,13 @@ all: $(BIN_TARGETS)
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/setup: setup.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHUFFLER_HEADERS) | $(BIN_DIR)
+$(BIN_DIR)/setup: setup.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/evaluator: evaluator.cpp $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
+$(BIN_DIR)/evaluator: evaluator.cpp $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/client: client.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
+$(BIN_DIR)/client: client.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/relay: $(SHUFFLER_DIR)/integration/relay.cpp $(SHUFFLER_HEADERS) | $(BIN_DIR)

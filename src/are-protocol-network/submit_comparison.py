@@ -26,20 +26,26 @@ WORKLOADS = (
 def main():
     parser = argparse.ArgumentParser(description="Submit one Phoenix job per ARE workload and client count.")
     parser.add_argument("--account")
+    parser.add_argument("--share-encryption", choices=("common-key", "sealed-box"),
+                        default=os.environ.get("ARE_SHARE_ENCRYPTION", "common-key"))
     args = parser.parse_args()
+    if args.share_encryption not in ("common-key", "sealed-box"):
+        parser.error("ARE_SHARE_ENCRYPTION must be common-key or sealed-box")
     os.chdir(NETWORK)
     fixtures = ROOT / "benchmark-inputs" / "shepherd-v1"
     subprocess.run([sys.executable, ROOT / "scripts/comparison_fixtures.py", "--out", fixtures,
                     "--reuse", "--workloads", "gausssum", "selection", "distinct", "lcb",
                     "--clients", *map(str, SIZES), "--repetitions", "1", "--candidates", "8",
                     "--lcb-dimension", "2", "--bit-width", "8", "--noise-owner", "0"], check=True)
-    jobs = Path("benchmark/phoenix/five-paired.tsv")
+    ledger_name = "five-paired-common-key.tsv" if args.share_encryption == "common-key" else "five-paired.tsv"
+    jobs = Path("benchmark/phoenix") / ledger_name
     jobs.parent.mkdir(parents=True, exist_ok=True)
     Path("logs").mkdir(exist_ok=True)
     allocation = ["--partition=cpu-large", "--nodes=1", "--ntasks=1"]
     if args.account:
         allocation.extend(["--account", args.account])
-    env = dict(os.environ, SHARES="184", OMP_NUM_THREADS="1", ARE_TIMEOUT_SECONDS=str(48 * 3600))
+    env = dict(os.environ, SHARES="184", OMP_NUM_THREADS="1", ARE_TIMEOUT_SECONDS=str(48 * 3600),
+               ARE_SHARE_ENCRYPTION=args.share_encryption)
     current_fixtures = {fixture_path(fixtures, work, n, d, 1).name
                         for n in SIZES for work, d, _ in WORKLOADS}
     with jobs.open("a+", newline="") as ledger:

@@ -1,5 +1,6 @@
 #include "net_serialize.h"
 #include "lcb_nodes.h"
+#include "share_keys.h"
 #include "gc_protocol.h"
 #include "../secure-shuffler/integration/evaluator_receive_shares.h"
 #include <iomanip>
@@ -8,6 +9,7 @@
 
 struct EvaluatorArgs {
     std::filesystem::path setup;
+    std::filesystem::path session_key;
     int base_port = 12345;
     std::string relay_host = "127.0.0.1";
     bool verbose = true;
@@ -18,6 +20,7 @@ static EvaluatorArgs parseArgs(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--setup" && i + 1 < argc) a.setup = argv[++i];
+        else if (arg == "--session-key-file" && i + 1 < argc) a.session_key = argv[++i];
         else if ((arg == "--port" || arg == "-p") && i + 1 < argc) a.base_port = std::stoi(argv[++i]);
         else if (arg == "--relay-host" && i + 1 < argc) a.relay_host = argv[++i];
         else if (arg == "-q") a.verbose = false;
@@ -40,14 +43,8 @@ int main(int argc, char** argv) try {
     parts.reserve(N);
     for (int c = 0; c < N; ++c) parts.push_back(readPartition(public_setup, c));
     const auto& circuit = parts.front();
-    secure_shuffler::PublicKey public_key;
-    secure_shuffler::SecretKey secret_key{};
-    SetupFile key_file(public_setup / "key.bin", std::ios::in);
-    key_file.recv_data(public_key.data(), public_key.size());
-    SetupFile secret_file(args.setup / "private" / "evaluator-key.bin", std::ios::in);
-    secret_file.recv_data(secret_key.data(), secret_key.size());
-    secure_shuffler::Analyzer analyzer(public_key, secret_key);
-    sodium_memzero(secret_key.data(), secret_key.size());
+    const auto encryption = share_keys::readMode(public_setup);
+    const auto analyzer = share_keys::loadAnalyzer(encryption, args.setup, args.session_key);
 
     std::vector<std::unique_ptr<emp::NetIO>> sockets;
     sockets.reserve(N);
@@ -218,6 +215,7 @@ int main(int argc, char** argv) try {
 
     const double decode_s = (boundary_decode_us + input_decode_us) / 1e6;
     std::cout << "P3_ANALYZER aggregation=scalar_masks shares_per_mask=" << circuit.shares;
+    std::cout << " share_encryption=" << share_keys::name(encryption);
     if (metadata.circuit_name == "lcb") {
         const char* circuit_name = increments ? "noisy_increments" : "fenwick";
         std::cout << " lcb_circuit=" << (nodes ? "fenwick_nodes" : circuit_name);

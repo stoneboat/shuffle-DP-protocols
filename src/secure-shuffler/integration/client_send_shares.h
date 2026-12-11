@@ -10,8 +10,8 @@ namespace secure_shuffler::integration {
 
 class ClientShareSender {
 public:
-    ClientShareSender(const PublicKey& key, const char* host, int relay_port)
-        : client_(key), relay_(host, relay_port, true) {}
+    ClientShareSender(const Client& cipher, const char* host, int relay_port)
+        : client_(cipher), relay_(host, relay_port, true) {}
 
     void send_data(const void* record, std::size_t length) {
         if (length != sizeof(masked_aggregation::Share)) {
@@ -63,7 +63,7 @@ public:
     }
 
 private:
-    Client client_;
+    const Client& client_;
     emp::NetIO relay_;
     double encryption_us_ = 0;
     double write_us_ = 0;

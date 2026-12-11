@@ -4,7 +4,7 @@
 #include "lcb_nodes.h"
 #include "distinct_presence.h"
 #include "client_noise.h"
-#include "../secure-shuffler/crypto.h"
+#include "share_keys.h"
 #include <climits>
 #include <iomanip>
 #include <iostream>
@@ -18,6 +18,7 @@ struct SetupArgs {
     std::string circuit = "treemech";
     int T = -1, D = 2, K = 8, NB = 8;
     int shares = 184;
+    share_keys::Mode encryption = share_keys::Mode::common_key;
     PartitionMode partition_mode = PART_TOPOLOGICAL_BALANCED;
     double gamma = 0.2;
     std::filesystem::path out;
@@ -57,6 +58,7 @@ static SetupArgs parseArgs(int argc, char** argv) {
         else if (arg == "--NB") a.NB = std::stoi(value());
         else if (arg == "--distinct-method") a.distinct_method = value();
         else if (arg == "--shares") a.shares = std::stoi(value());
+        else if (arg == "--share-encryption") a.encryption = share_keys::parse(value());
         else if (arg == "--partition" || arg == "--part") a.partition_mode = parsePartitionMode(value());
         else if (arg == "--unbalanced") a.partition_mode = PART_UNBALANCED;
         else if (arg == "--gamma") a.gamma = std::stod(value());
@@ -312,7 +314,6 @@ static void writeSetup(const SetupArgs& args, emp::BristolFormat* circuit,
     const auto public_dir = args.out / "public";
     const auto private_dir = args.out / "private";
     std::filesystem::create_directory(public_dir);
-    std::filesystem::create_directory(private_dir);
     if (args.circuit == "gausssum" && (args.benchmark_fixture || args.sample_gaussian || args.sample_noise))
         writeGaussianSetup(args, owners, public_dir);
     if (args.circuit == "distinct") {
@@ -345,23 +346,24 @@ static void writeSetup(const SetupArgs& args, emp::BristolFormat* circuit,
         sendPartitionInfo(&file, pi);
         file.close();
     }
-    SetupFile public_file(public_dir / "key.bin", std::ios::out);
-    SetupFile private_file(private_dir / "evaluator-key.bin", std::ios::out);
-    secure_shuffler::PublicKey public_key;
-    secure_shuffler::SecretKey secret_key{};
-    secure_shuffler::detail::initialize_sodium();
-    try {
-        if (crypto_box_keypair(public_key.data(), secret_key.data()) != 0)
+    if (args.encryption == share_keys::Mode::sealed_box) {
+        std::filesystem::create_directory(private_dir);
+        secure_shuffler::PublicKey public_key;
+        share_keys::BoxSecretKey secret;
+        secure_shuffler::detail::initialize_sodium();
+        if (crypto_box_keypair(public_key.data(), secret.bytes.data()) != 0)
             throw std::runtime_error("Evaluator key generation failed");
-        private_file.send_data(secret_key.data(), secret_key.size());
-    } catch (...) {
-        sodium_memzero(secret_key.data(), secret_key.size());
-        throw;
+        SetupFile private_file(private_dir / "evaluator-key.bin", std::ios::out);
+        private_file.send_data(secret.bytes.data(), secret.bytes.size());
+        private_file.close();
+        SetupFile public_file(public_dir / "key.bin", std::ios::out);
+        public_file.send_data(public_key.data(), public_key.size());
+        public_file.close();
     }
-    sodium_memzero(secret_key.data(), secret_key.size());
-    private_file.close();
-    public_file.send_data(public_key.data(), public_key.size());
-    public_file.close();
+    std::ofstream mode_file(public_dir / "share-encryption.txt");
+    mode_file << share_keys::name(args.encryption) << '\n';
+    mode_file.close();
+    if (!mode_file) throw std::runtime_error("Cannot write share encryption mode");
     std::ofstream metadata(public_dir / "experiment.txt");
     metadata << args.num_clients << ' ' << args.circuit << ' ' << args.K << ' '
              << partitionModeName(args.partition_mode) << ' ' << totalBoundaryPins(partition) << '\n';
