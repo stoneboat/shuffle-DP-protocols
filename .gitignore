@@ -14,6 +14,7 @@ __pycache__/
 
 # Local cryptographic dependencies and build products
 /src/utils/mcl/
+/src/utils/libsodium/install/
 /src/utils/emp-tool/
 /src/are-protocol/bin/
 /src/are-protocol-network/bin/

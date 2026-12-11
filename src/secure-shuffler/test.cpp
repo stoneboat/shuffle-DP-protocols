@@ -5,6 +5,8 @@
 #include <exception>
 #include <iostream>
 #include <set>
+#include <map>
+#include <algorithm>
 #include <stdexcept>
 #include <vector>
 
@@ -78,35 +80,69 @@ void test_rejection() {
           "Valid decryption failed after rejection of a malformed envelope");
 }
 
-void test_common_key() {
+void test_common_key(secure_shuffler::CommonCipher cipher) {
     secure_shuffler::detail::initialize_sodium();
     secure_shuffler::SessionKey key, other;
     crypto_aead_xchacha20poly1305_ietf_keygen(key.bytes.data());
     crypto_aead_xchacha20poly1305_ietf_keygen(other.bytes.data());
-    Client alice(key), bob(key);
-    Analyzer analyzer(key), wrong_session(other);
+    const auto nonce_size = secure_shuffler::nonceBytes(cipher);
+    Client alice(key, cipher), bob(key, cipher);
+    Analyzer analyzer(key, cipher), wrong_session(other, cipher);
     for (const auto& message : {Bytes{}, binary_message(42)}) {
         const auto first = alice.encrypt(message);
         const auto second = alice.encrypt(message);
         const auto third = bob.encrypt(message);
-        check(first.size() == message.size() + 24 + 16, "Wrong common-key envelope size");
+        check(first.size() == message.size() + alice.overhead(), "Wrong common-key envelope size");
         std::set<Bytes> nonces;
         Shuffler shuffler;
         for (const auto& record : {first, second, third}) {
-            nonces.emplace(record.begin(), record.begin() + 24);
+            nonces.emplace(record.begin(), record.begin() + nonce_size);
             shuffler.submit(record);
         }
         check(nonces.size() == 3, "Repeated common-key nonce");
         for (const auto& record : shuffler.flush())
             check(analyzer.decrypt(record) == message, "Common-key shuffle round trip failed");
         expect_rejection(wrong_session, first, "Accepted a different session key");
-        for (std::size_t offset : {std::size_t(0), std::size_t(24), first.size() - 1}) {
+        for (std::size_t offset : {std::size_t(0), nonce_size, first.size() - 1}) {
             auto damaged = first;
             damaged[offset] ^= 1;
             expect_rejection(analyzer, damaged, "Accepted a modified nonce, ciphertext, or tag");
         }
         expect_rejection(analyzer, Bytes(first.begin(), first.end() - 1), "Accepted a truncated record");
     }
+    constexpr std::size_t count = 2049, width = 42;
+    const std::size_t stride = width + alice.overhead();
+    const Bytes messages = binary_message(count * width);
+    auto boxes = alice.encryptRecords(messages.data(), width, count);
+    check(boxes.size() == count * stride, "Incorrect batch framing");
+    check(analyzer.decryptRecords(boxes.data(), stride, count) == messages, "Batch round trip failed");
+    std::set<Bytes> nonces;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto* box = boxes.data() + i * stride;
+        nonces.emplace(box, box + nonce_size);
+        Bytes opened(width);
+        const auto* body = box + nonce_size;
+        const auto body_size = stride - nonce_size;
+        int rc;
+        if (cipher == secure_shuffler::CommonCipher::aegis128l)
+            rc = crypto_aead_aegis128l_decrypt(opened.data(), nullptr, nullptr, body, body_size,
+                                               nullptr, 0, box, key.bytes.data());
+        else if (cipher == secure_shuffler::CommonCipher::xsalsa)
+            rc = crypto_secretbox_open_easy(opened.data(), body, body_size, box, key.bytes.data());
+        else
+            rc = crypto_aead_xchacha20poly1305_ietf_decrypt(opened.data(), nullptr, nullptr, body, body_size,
+                                                            nullptr, 0, box, key.bytes.data());
+        check(rc == 0 && std::equal(opened.begin(), opened.end(), messages.begin() + i * width),
+              "Individual batch record could not be authenticated by libsodium");
+    }
+    check(nonces.size() == count, "Repeated nonce within batch");
+    boxes[(count / 2) * stride] ^= 1;
+    try {
+        (void)analyzer.decryptRecords(boxes.data(), stride, count);
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error("Accepted corrupted record in middle of batch");
 }
 
 // Exhaust all legal draws for three elements. Identity is one valid outcome.
@@ -117,7 +153,7 @@ void test_three_element_permutations() {
         for (std::uint32_t second = 0; second < 2; ++second) {
             auto order = input;
             unsigned calls = 0;
-            secure_shuffler::detail::permute(order, [&](std::size_t bound) {
+            secure_shuffler::detail::permute(order.data(), order.size(), [&](std::size_t bound) {
                 check(calls < 2 && bound == 3 - calls, "Unexpected shuffle draw");
                 return calls++ == 0 ? first : second;
             });
@@ -128,6 +164,46 @@ void test_three_element_permutations() {
         }
     }
     check(seen.size() == 6, "Distinct draws must produce all six permutations");
+}
+
+void test_bucket_distribution() {
+    const std::vector<Bytes> input{{0}, {1}, {2}, {3}};
+    std::map<std::vector<Bytes>, int> weights;
+    // Each bit assignment is equally likely. Weight its conditional permutations by 1/(L! R!).
+    const int factorial[] = {1, 1, 2, 6, 24};
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        auto order = input;
+        const auto left = secure_shuffler::detail::splitBuckets(order.data(), order.size(), [mask] { return mask; });
+        const auto middle = order.begin() + left;
+        std::sort(order.begin(), middle);
+        std::sort(middle, order.end());
+        do {
+            do { weights[order] += 24 / (factorial[left] * factorial[4 - left]); }
+            while (std::next_permutation(middle, order.end()));
+        } while (std::next_permutation(order.begin(), middle));
+    }
+    check(weights.size() == 24, "Missing cross-bucket permutation");
+    for (const auto& entry : weights) check(entry.second == 16, "Biased bucket permutation");
+}
+
+void test_parallel_batch() {
+    constexpr std::uint32_t count = 2 * secure_shuffler::detail::min_worker_records;
+    Shuffler relay;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        Bytes box(sizeof(i));
+        std::memcpy(box.data(), &i, sizeof(i));
+        relay.submit(std::move(box));
+    }
+    std::vector<bool> seen(count);
+    const auto shuffled = relay.flush(3);
+    check(shuffled.size() == count, "Parallel shuffle changed count");
+    for (const auto& box : shuffled) {
+        std::uint32_t id;
+        check(box.size() == sizeof(id), "Parallel shuffle changed record size");
+        std::memcpy(&id, box.data(), sizeof(id));
+        check(id < count && !seen[id], "Parallel shuffle corrupted or repeated a record");
+        seen[id] = true;
+    }
 }
 
 void test_wide_shuffle_indices() {
@@ -182,9 +258,13 @@ int main() {
     try {
         test_encryption();
         test_rejection();
-        test_common_key();
+        test_common_key(secure_shuffler::default_cipher);
+        test_common_key(secure_shuffler::CommonCipher::xchacha);
+        test_common_key(secure_shuffler::CommonCipher::xsalsa);
         test_three_element_permutations();
         test_wide_shuffle_indices();
+        test_bucket_distribution();
+        test_parallel_batch();
         test_batches();
         std::cout << "Secure shuffler tests passed\n";
         return 0;

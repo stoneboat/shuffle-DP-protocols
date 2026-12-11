@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <omp.h>
 
 struct EvaluatorArgs {
     std::filesystem::path setup;
@@ -72,19 +73,21 @@ int main(int argc, char** argv) try {
     double boundary_decode_us = 0;
     secure_shuffler::integration::EvaluatorShareReceiver batch(parts);
     using masked_aggregation::Kind;
+    using secure_shuffler::integration::forLabelBytes;
     const auto& pp = ot_decode.getParams();
     auto receive_boundary = [&](int consumer, int wire) {
         uint8_t diff0[16], diff1[16];
-        for (int j = 0; j < 16; j++) {
-            auto sum = batch.unmask(Kind::boundary, boundaryShareTag(consumer, wire, j, circuit.num_wires), pp);
-            ScopedTimer timer(boundary_decode_us);
+        const auto sums = batch.unmaskLabel(Kind::boundary, boundaryShareTag(consumer, wire, 0, circuit.num_wires), pp);
+        ScopedTimer timer(boundary_decode_us);
+        forLabelBytes([&](int j) {
+            const auto& sum = sums[j];
             std::vector<int> mask(16);
             for (int bit = 0; bit < 16; bit++) mask[bit] = (sum.mask >> bit) & 1;
             auto [first, second] = pxt_decode.DecodeAggregated(sum.enc[0], sum.enc[1], mask);
             if (first.empty() || second.empty()) throw std::runtime_error("Boundary ARE decode failed");
             diff0[j] = bitsToUint8(first);
             diff1[j] = bitsToUint8(second);
-        }
+        });
         BoundaryTransferResult transfer{};
         memcpy(&transfer.xor_diff_0, diff0, 16);
         memcpy(&transfer.xor_diff_1, diff1, 16);
@@ -141,13 +144,14 @@ int main(int argc, char** argv) try {
         for (size_t i = 0; i < parts[c].garbled_inputs.size(); ++i) {
             int wire = parts[c].garbled_inputs[i];
             uint8_t bytes[16];
-            for (int j = 0; j < 16; ++j) {
-                auto sum = batch.unmask(Kind::input, inputOTTag(c, wire, j, total_inputs), pp);
-                ScopedTimer timer(input_decode_us);
+            const auto sums = batch.unmaskLabel(Kind::input, inputOTTag(c, wire, 0, total_inputs), pp);
+            ScopedTimer timer(input_decode_us);
+            forLabelBytes([&](int j) {
+                const auto& sum = sums[j];
                 auto decoded = ot_decode.DecodeAggregated(sum.enc[0], sum.enc[1]);
                 if (decoded.empty()) throw std::runtime_error("Shuffled input ARE decode failed");
                 bytes[j] = bitsToUint8(decoded);
-            }
+            });
             memcpy(&eva_inputs[c][i], bytes, sizeof(bytes));
         }
     }
@@ -216,6 +220,7 @@ int main(int argc, char** argv) try {
     const double decode_s = (boundary_decode_us + input_decode_us) / 1e6;
     std::cout << "P3_ANALYZER aggregation=scalar_masks shares_per_mask=" << circuit.shares;
     std::cout << " share_encryption=" << share_keys::name(encryption);
+    std::cout << " share_cipher=" << analyzer.cipherName() << " threads=" << omp_get_max_threads();
     if (metadata.circuit_name == "lcb") {
         const char* circuit_name = increments ? "noisy_increments" : "fenwick";
         std::cout << " lcb_circuit=" << (nodes ? "fenwick_nodes" : circuit_name);

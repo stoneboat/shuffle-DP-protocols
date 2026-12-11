@@ -125,7 +125,7 @@ int main(int argc, char** argv) try {
         || args.input_bits.find_first_not_of("01") != std::string::npos)
         throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
     const auto cipher = share_keys::readMode(args.setup) == share_keys::Mode::common_key
-        ? secure_shuffler::Client(share_keys::readSessionKey(args.session_key))
+        ? secure_shuffler::Client(share_keys::readSessionKey(args.session_key), share_keys::readCipher(args.setup))
         : secure_shuffler::Client(share_keys::readPublicKey(args.setup, args.session_key));
     auto connection = std::make_unique<emp::NetIO>(args.host.c_str(), args.base_port + c, true);
     auto* io = connection.get();
@@ -153,7 +153,8 @@ int main(int argc, char** argv) try {
             pxt_pool.push_back(std::move(pxt));
         }
     }
-    waitForBenchmarkStart("client-" + std::to_string(c));
+    auto start_ns = waitForBenchmarkStart("client-" + std::to_string(c));
+    if (!start_ns) start_ns = monotonicNanos();
 
     ClientMetrics metrics;
     if (encodes_noise) {
@@ -303,9 +304,10 @@ int main(int argc, char** argv) try {
     sendShuffledInputs(*io, relay, pi, args.input_bits, W0_wire, delta, pp, ot_pool, metrics);
     io->flush();
     relay.finish();
+    const double online_s = double(monotonicNanos() - start_ns) / 1e9;
     metrics.wire_total_bytes = io->counter + relay.wire_bytes();
 
-    relay.report(c, metrics, io->counter);
+    relay.report(c, metrics, io->counter, online_s);
     if (const char* directory = std::getenv("ARE_BENCHMARK_SYNC")) {
         auto result = readExperiment(args.setup);
         result.circuit_gates = pi.num_gates;

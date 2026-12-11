@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <omp.h>
 #include <stdexcept>
 #include <string_view>
 
@@ -59,7 +60,8 @@ void relay(int clients, int base_port) {
     }
 
     const auto before_permute = Clock::now();
-    auto batch = shuffler.flush();
+    const int shuffle_workers = omp_get_max_threads();
+    auto batch = shuffler.flush(shuffle_workers);
     const auto permute_time = Clock::now() - before_permute;
 
     // A single outgoing stream carries only shuffled boxes and record lengths.
@@ -71,9 +73,12 @@ void relay(int clients, int base_port) {
     const std::uint32_t end = 0;
     output.send_data(&end, sizeof(end));
     output.flush();
+    const auto forward_time = Clock::now() - (before_permute + permute_time);
     std::cout << std::fixed << std::setprecision(9)
               << "P3_RELAY ingress_s=" << std::chrono::duration<double>(enqueue_time).count()
               << " permute_s=" << std::chrono::duration<double>(permute_time).count()
+              << " worker_limit=" << shuffle_workers
+              << " forward_s=" << std::chrono::duration<double>(forward_time).count()
               << " payload_bytes=" << payload_bytes << " records=" << batch.size()
               << " ingress_wire_bytes=" << ingress_wire_bytes
               << " egress_wire_bytes=" << output.counter << '\n';

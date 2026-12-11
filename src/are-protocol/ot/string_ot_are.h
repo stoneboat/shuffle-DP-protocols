@@ -112,7 +112,7 @@ public:
         return DecodeAggregated(sum1, sum2);
     }
 
-    std::vector<int> DecodeAggregated(const EncodedData& sum1, const EncodedData& sum2) {
+    std::vector<int> DecodeAggregated(const EncodedData& sum1, const EncodedData& sum2) const {
         std::vector<int> y1 = rabin_ot.Decode(sum1);
         std::vector<int> y2 = rabin_ot.Decode(sum2);
 

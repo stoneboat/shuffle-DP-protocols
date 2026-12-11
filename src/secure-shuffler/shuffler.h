@@ -2,8 +2,9 @@
 
 #include "crypto.h"
 
+#include <algorithm>
 #include <cstdint>
-#include <limits>
+#include <future>
 #include <string_view>
 #include <utility>
 
@@ -20,23 +21,62 @@ inline std::uint64_t uniform_index64(std::uint64_t bound, Draw draw) {
     return value % bound;
 }
 
-inline std::size_t shuffle_index(std::size_t bound) {
-    if (bound <= std::numeric_limits<std::uint32_t>::max())
-        return randombytes_uniform(static_cast<std::uint32_t>(bound));
-    return uniform_index64(bound, [] {
-        std::uint64_t value;
-        randombytes_buf(&value, sizeof(value));
-        return value;
-    });
-}
-
 // Fisher-Yates with a draw uniform in [0, remaining).
 template<class Draw>
-inline void permute(std::vector<Bytes>& batch, Draw draw) {
-    for (auto remaining = batch.size(); remaining > 1; --remaining) {
+inline void permute(Bytes* batch, std::size_t count, Draw draw) {
+    for (auto remaining = count; remaining > 1; --remaining) {
         auto index = draw(remaining);
         std::swap(batch[remaining - 1], batch[index]);
     }
+}
+
+class RandomWords {
+public:
+    std::uint64_t next() {
+        if (cursor_ == words_.size()) {
+            randombytes_buf(words_.data(), sizeof(words_));
+            cursor_ = 0;
+        }
+        return words_[cursor_++];
+    }
+    ~RandomWords() { sodium_memzero(words_.data(), sizeof(words_)); }
+private:
+    std::array<std::uint64_t, 512> words_;
+    std::size_t cursor_ = words_.size();
+};
+
+// Give each record an independent fair bucket bit. A worker only touches its own range.
+template<class DrawWord>
+inline std::size_t splitBuckets(Bytes* batch, std::size_t count, DrawWord draw) {
+    std::size_t left = 0;
+    for (std::size_t base = 0; base < count;) {
+        const auto block = std::min<std::size_t>(64, count - base);
+        std::uint64_t bits = draw();
+        if (block < 64) bits &= (std::uint64_t{1} << block) - 1;
+        while (bits) {
+            const auto offset = __builtin_ctzll(bits);
+            std::swap(batch[left++], batch[base + offset]);
+            bits &= bits - 1; // Consume the lowest set bit.
+        }
+        base += block;
+    }
+    return left;
+}
+
+inline constexpr std::size_t min_worker_records = 1U << 20;
+
+inline void shuffleRange(Bytes* batch, std::size_t count, std::size_t workers) {
+    RandomWords random;
+    if (workers < 2 || count < 2 * min_worker_records) {
+        permute(batch, count, [&](std::size_t bound) {
+            return uniform_index64(bound, [&] { return random.next(); });
+        });
+        return;
+    }
+    const auto left = splitBuckets(batch, count, [&] { return random.next(); });
+    auto first = std::async(std::launch::async, shuffleRange, batch, left, workers / 2);
+    shuffleRange(batch + left, count - left, workers - workers / 2);
+    first.get();
 }
 } // namespace detail
 
@@ -49,10 +89,10 @@ public:
         pending_.push_back(std::move(ciphertext));
     }
 
-    std::vector<Bytes> flush() {
+    std::vector<Bytes> flush(std::size_t workers = 1) {
         std::vector<Bytes> outgoing;
         outgoing.swap(pending_);
-        detail::permute(outgoing, detail::shuffle_index);
+        detail::shuffleRange(outgoing.data(), outgoing.size(), workers);
         return outgoing;
     }
 

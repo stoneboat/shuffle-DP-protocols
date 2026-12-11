@@ -21,7 +21,7 @@ def wait_until(condition, children, deadline):
                 raise RuntimeError(f"{role} exited with status {status}")
         if condition():
             return
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("Timed out waiting for the protocol processes")
         time.sleep(0.01)
 
@@ -57,6 +57,12 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
     }
     if "aggregation" in evaluator:
         row.update(aggregation=evaluator["aggregation"], shares_per_mask=evaluator["shares_per_mask"])
+    if "share_cipher" in evaluator:
+        row.update(share_cipher=evaluator["share_cipher"], evaluator_threads=evaluator["threads"])
+    if "forward_s" in relay:
+        row["relay_forward_s"] = relay["forward_s"]
+    if "worker_limit" in relay:
+        row["relay_worker_limit"] = relay["worker_limit"]
     if circuit == "distinct":
         method = public / "distinct-method.txt"
         row["distinct_circuit"] = method.read_text().strip() if method.exists() else "bitonic_sort"
@@ -94,9 +100,16 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
     with csv_path.open("x") as file:
         for i, role in enumerate(client_roles):
             header, values = (sync / f"{role}.csv").read_text().splitlines()
+            extra = {"share_encryption": row["share_encryption"], "are_s": clients[i]["are_s"],
+                     "encrypt_s": clients[i]["encrypt_s"]}
+            extra["client_compute_s"] = f"{float(extra['are_s']) + float(extra['encrypt_s']):.9f}"
+            if "share_cipher" in row:
+                extra["share_cipher"] = row["share_cipher"]
+            if "online_s" in clients[i]:
+                extra.update(client_online_s=clients[i]["online_s"], client_threads=clients[i]["threads"])
             if i == 0:
-                file.write(header + ",share_encryption\n")
-            file.write(values + "," + row["share_encryption"] + "\n")
+                file.write(header + "," + ",".join(extra) + "\n")
+            file.write(values + "," + ",".join(extra.values()) + "\n")
     for line in outputs:
         print(line, flush=True)
 
@@ -148,6 +161,11 @@ def run(args, fixture=None):
         roles[role] = [args.bin_dir / "client", "--setup", public, "--port", port,
                        "--id", str(c), "--input-file", bits, "-q"]
     env = dict(os.environ, ARE_BENCHMARK_SYNC=str(sync))
+    server_env = env.copy()
+    if "SLURM_CPUS_PER_TASK" in env:
+        cpus = int(env["SLURM_CPUS_PER_TASK"])
+        env["OMP_NUM_THREADS"] = str(max(1, (cpus - 2) // n))
+        server_env["OMP_NUM_THREADS"] = str(max(1, cpus - 1))
     children = {}
     key_holders = {"analyzer", *client_roles}
     session_key = os.urandom(32) if encryption == "common-key" else None
@@ -157,14 +175,15 @@ def run(args, fixture=None):
             if needs_key:
                 command.extend(["--session-key-file", "-"])
             with (out / f"{role}.log").open("x") as log:
-                child = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                child = subprocess.Popen(command, env=server_env if role in ("analyzer", "relay") else env,
+                                         stdout=log, stderr=subprocess.STDOUT,
                                          stdin=subprocess.PIPE if needs_key else subprocess.DEVNULL)
             children[role] = child
             if needs_key:
                 with child.stdin as pipe:
                     pipe.write(session_key)
         del session_key
-        deadline = time.monotonic() + args.timeout
+        deadline = time.monotonic() + args.timeout if args.timeout != 0 else None
         ready = [sync / f"{role}.ready" for role in ["evaluator", *client_roles]]
         wait_until(lambda: all(path.is_file() for path in ready), children, deadline)
         start_file = sync / "start.tmp"
@@ -202,7 +221,8 @@ def main():
                         default=os.environ.get("ARE_DISTINCT_METHOD"))
     parser.add_argument("--fixture-shares", type=int, default=184)
     parser.add_argument("--csv", type=Path, help="per-client CSV destination")
-    parser.add_argument("--timeout", type=int, default=os.environ.get("ARE_TIMEOUT_SECONDS", 7200))
+    parser.add_argument("--timeout", type=int, default=os.environ.get("ARE_TIMEOUT_SECONDS", 7200),
+                        help="seconds to wait for online processes (0 disables the timer)")
     parser.add_argument("setup_options", nargs=argparse.REMAINDER, help="options for bin/setup after --")
     args = parser.parse_args()
     if args.setup_options[:1] == ["--"]:

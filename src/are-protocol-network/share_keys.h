@@ -48,6 +48,15 @@ inline secure_shuffler::SessionKey readSessionKey(const std::filesystem::path& p
     return key;
 }
 
+inline secure_shuffler::CommonCipher readCipher(const std::filesystem::path& public_dir) {
+    const auto path = public_dir / "share-cipher.txt";
+    if (!std::filesystem::exists(path)) return secure_shuffler::CommonCipher::xchacha;
+    std::ifstream file(path);
+    std::string value, extra;
+    if (!(file >> value) || file >> extra) throw std::runtime_error("Invalid share cipher metadata");
+    return secure_shuffler::parseCipher(value);
+}
+
 inline secure_shuffler::PublicKey readPublicKey(const std::filesystem::path& public_dir,
                                                 const std::filesystem::path& session_key) {
     if (!session_key.empty()) throw std::invalid_argument("A sealed-box setup cannot use a session key");
@@ -59,7 +68,8 @@ inline secure_shuffler::PublicKey readPublicKey(const std::filesystem::path& pub
 
 inline secure_shuffler::Analyzer loadAnalyzer(Mode mode, const std::filesystem::path& setup,
                                               const std::filesystem::path& session_key) {
-    if (mode == Mode::common_key) return secure_shuffler::Analyzer(readSessionKey(session_key));
+    if (mode == Mode::common_key)
+        return secure_shuffler::Analyzer(readSessionKey(session_key), readCipher(setup / "public"));
     const auto public_key = readPublicKey(setup / "public", session_key);
     BoxSecretKey secret;
     SetupFile file(setup / "private" / "evaluator-key.bin", std::ios::in);

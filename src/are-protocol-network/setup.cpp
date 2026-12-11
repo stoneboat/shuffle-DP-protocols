@@ -359,6 +359,11 @@ static void writeSetup(const SetupArgs& args, emp::BristolFormat* circuit,
         SetupFile public_file(public_dir / "key.bin", std::ios::out);
         public_file.send_data(public_key.data(), public_key.size());
         public_file.close();
+    } else {
+        std::ofstream file(public_dir / "share-cipher.txt");
+        file << secure_shuffler::cipherName(secure_shuffler::default_cipher) << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("Cannot write common-key cipher");
     }
     std::ofstream mode_file(public_dir / "share-encryption.txt");
     mode_file << share_keys::name(args.encryption) << '\n';
@@ -389,6 +394,10 @@ static void writeBenchmarkInputs(const SetupArgs& args, emp::BristolFormat* circ
 }
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--print-default-share-cipher") {
+        std::cout << secure_shuffler::cipherName(secure_shuffler::default_cipher) << '\n';
+        return 0;
+    }
     const auto args = parseArgs(argc, argv);
     const uint64_t start = monotonicNanos();
     std::unique_ptr<emp::BristolFormat> circuit(buildCircuit(args));

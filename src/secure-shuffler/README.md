@@ -4,17 +4,19 @@ The standalone sealed-box benchmark encrypts each message to the analyzer’s pu
 
 ## Build and test
 
-Use a C++17 compiler, GNU Make, `pkg-config`, and libsodium development headers and library (tested with 1.0.18). From the repository root:
+Use a C++17 compiler, GNU Make, `pkg-config`, and libsodium 1.0.19 or newer with development headers. From the repository root:
 
 ```bash
+# If your system only provides libsodium 1.0.18:
+bash scripts/install_libsodium.sh "$PWD/src/utils/libsodium/install"
+export PKG_CONFIG_PATH="$PWD/src/utils/libsodium/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LD_LIBRARY_PATH="$PWD/src/utils/libsodium/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cd src/secure-shuffler
-# On PACE, expose the installed headers and linker metadata in this shell.
-export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
 pkg-config --modversion libsodium
 make test
 ```
 
-On a system where `pkg-config` already finds libsodium, omit the `export` line. `make` builds `bin/test`. `make test` also runs it and exits nonzero on a failed check. Both commands work independently of the ARE directories, notebooks, and data.
+If the system already provides a compatible libsodium, skip the install and exports. `make` builds `bin/test`. `make test` also runs it and exits nonzero on a failed check. Both commands work independently of the ARE directories, notebooks, and data.
 
 ## Interface and message format
 
@@ -37,7 +39,7 @@ void example() {
 
 - `crypto.h` defines `Client` and `Analyzer`. In the sealed-box example above the analyzer generates a key pair with `crypto_box_keypair`. Only its public key is exported. Each `encrypt` call uses `crypto_box_seal` with a fresh ephemeral key. `decrypt` calls `crypto_box_seal_open` and throws `std::invalid_argument` for a malformed box, a failed integrity check, or a recipient-key mismatch. The analyzer wipes its secret key on destruction.
 - A plaintext is an arbitrary byte string, including the empty string. A sealed box consists of a 32-byte ephemeral X25519 public key, a 16-byte Poly1305 tag, and the XSalsa20-encrypted payload. The overhead is exactly 48 bytes. Libsodium derives the nonce from the ephemeral and recipient public keys. The caller supplies one complete box per record. [Libsodium sealed boxes](https://doc.libsodium.org/public-key_cryptography/sealed_boxes)
-- `shuffler.h` accepts one ciphertext and optional ingress metadata per `submit`. It stores only the ciphertext, without a sender field or a per-client sub-batch. `flush()` empties the queue and transfers a flat vector to the caller for delivery. Fisher–Yates samples swap indices using libsodium’s `randombytes_uniform` for 32-bit bounds and rejection sampling from uniform 64-bit words for larger bounds. The full batch resides in memory. Empty and singleton batches are valid. Any ordering, including the input ordering, is a possible outcome. [Libsodium random data](https://doc.libsodium.org/generating_random_data)
+- `shuffler.h` accepts one ciphertext and optional ingress metadata per `submit`. It stores only the ciphertext, without a sender field or a per-client sub-batch. `flush()` empties the queue and transfers a flat vector to the caller for delivery. With multiple workers, a large batch is split in place using one independent random bit per record. The two disjoint groups are shuffled concurrently. Conditional on the left group’s size, every subset of that size is equally likely. Uniform permutations within both groups therefore give a uniform permutation of the whole batch. Each small group uses Fisher–Yates with unbiased indices drawn from libsodium. Group membership is independent of client identity. The full batch resides in memory. Empty and singleton batches are valid. Any ordering, including the input ordering, is a possible outcome. [Libsodium random data](https://doc.libsodium.org/generating_random_data)
 
 ## Trust and observable metadata
 
@@ -103,7 +105,7 @@ export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/li
 make -j2 -C src/are-protocol-network MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
 ```
 
-Setup writes the public partition and share encryption mode. For a common-key run the launcher privately gives the same fresh key to the evaluator and each honest client at startup. Each client sends its masked triples over its existing evaluator connection in public partition order. Each plaintext share contains an 8-byte tag, a 1-byte input/boundary identifier, a 1-byte coordinate and a 32-byte payload. The seventh boundary coordinate holds an independently shared 32-bit XOR mask with zero padding. The shuffler permutes the flat batch once. Restricting a uniform permutation to each disjoint coordinate list gives independent uniform orders for those lists. The evaluator combines the direct triples by tag and cancels the sums of their masks after receiving the shuffled shares. The common-key record uses a 24-byte random nonce and a 16-byte authentication tag, for 82 bytes per record. Sealed boxes use 90 bytes. Each hop adds a 4-byte length prefix. The timing window includes client encoding through decoding the result.
+Setup writes the public partition and share encryption mode. For a common-key run the launcher privately gives the same fresh key to the evaluator and each honest client at startup. Each client sends its masked triples over its existing evaluator connection in public partition order. Each plaintext share contains an 8-byte tag, a 1-byte input/boundary identifier, a 1-byte coordinate and a 32-byte payload. The seventh boundary coordinate holds an independently shared 32-bit XOR mask with zero padding. The shuffler permutes the flat batch once. Restricting a uniform permutation to each disjoint coordinate list gives independent uniform orders for those lists. The evaluator combines the direct triples by tag and cancels the sums of their masks after receiving the shuffled shares. The common-key AEGIS-128L record uses a 16-byte random nonce and a 32-byte authentication tag, for 90 bytes per record. Sealed boxes use 90 bytes. Each hop adds a 4-byte length prefix. The timing window includes client encoding through decoding the result.
 
 Set `tables` to the directory containing `lookup_12.mmap.bin` and `lookup_20.mmap.bin`. To create them if needed:
 

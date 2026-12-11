@@ -9,14 +9,14 @@ SODIUM_LIBS = $(shell $(PKG_CONFIG) --libs libsodium)
 all: bin/test
 
 bin/test: test.cpp crypto.h shuffler.h Makefile
-	@$(PKG_CONFIG) --exists libsodium || { echo "libsodium development files required (see README.md)" >&2; exit 1; }
+	@$(PKG_CONFIG) --atleast-version=1.0.19 libsodium || { echo "libsodium >= 1.0.19 development files required (see README.md)" >&2; exit 1; }
 	mkdir -p bin
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 $(SODIUM_CFLAGS) test.cpp -o $@ $(LDFLAGS) $(SODIUM_LIBS) $(LDLIBS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread $(SODIUM_CFLAGS) test.cpp -o $@ $(LDFLAGS) $(SODIUM_LIBS) $(LDLIBS)
 
 benchmark: bin/benchmark
 
 bin/benchmark: benchmark.cpp crypto.h shuffler.h Makefile
-	@$(PKG_CONFIG) --exists libsodium || { echo "libsodium development files required (see README.md)" >&2; exit 1; }
+	@$(PKG_CONFIG) --atleast-version=1.0.19 libsodium || { echo "libsodium >= 1.0.19 development files required (see README.md)" >&2; exit 1; }
 	mkdir -p bin
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -pthread $(SODIUM_CFLAGS) benchmark.cpp -o $@ $(LDFLAGS) $(SODIUM_LIBS) $(LDLIBS)
 

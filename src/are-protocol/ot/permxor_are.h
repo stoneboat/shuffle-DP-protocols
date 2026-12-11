@@ -42,7 +42,7 @@ class PermXOTARE {
     StringOTARE ot;     // OT with message length 2*ell_A
     int ell_A;          // wire label length (outer)
 
-    std::vector<int> xorVec(const std::vector<int>& a, const std::vector<int>& b) {
+    std::vector<int> xorVec(const std::vector<int>& a, const std::vector<int>& b) const {
         std::vector<int> r(a.size());
         for (size_t i = 0; i < a.size(); i++) r[i] = a[i]^b[i];
         return r;
@@ -109,7 +109,7 @@ public:
         };
     }
 
-    std::pair<std::vector<int>, std::vector<int>> DecodeAggregated(const EncodedData& first, const EncodedData& second, const std::vector<int>& xor_part) {
+    std::pair<std::vector<int>, std::vector<int>> DecodeAggregated(const EncodedData& first, const EncodedData& second, const std::vector<int>& xor_part) const {
         assert((int)xor_part.size() == 2 * ell_A);
         auto decoded = ot.DecodeAggregated(first, second);
         if (decoded.empty()) return {{}, {}};

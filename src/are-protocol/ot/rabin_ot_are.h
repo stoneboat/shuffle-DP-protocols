@@ -387,7 +387,7 @@ public:
     // Decode: recover s from aggregated encoding.
     // If lookup table is built, uses O(1) hash lookup.
     // Otherwise falls back to brute-force O(2^ell_A) search.
-    std::vector<int> Decode(const EncodedData& sum) {
+    std::vector<int> Decode(const EncodedData& sum) const {
         GT e_Y1_Y2, e_inv, P;
         pairing(e_Y1_Y2, sum.part1, sum.part2);
         GT::inv(e_inv, e_Y1_Y2);

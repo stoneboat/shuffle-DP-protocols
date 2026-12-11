@@ -25,27 +25,31 @@ WORKLOADS = (
 
 def main():
     parser = argparse.ArgumentParser(description="Submit one Phoenix job per ARE workload and client count.")
-    parser.add_argument("--account")
+    parser.add_argument("--account", default="gts-vzikas3")
     parser.add_argument("--share-encryption", choices=("common-key", "sealed-box"),
                         default=os.environ.get("ARE_SHARE_ENCRYPTION", "common-key"))
     args = parser.parse_args()
     if args.share_encryption not in ("common-key", "sealed-box"):
         parser.error("ARE_SHARE_ENCRYPTION must be common-key or sealed-box")
     os.chdir(NETWORK)
+    if args.share_encryption == "common-key":
+        setup = Path("bin/setup")
+        if not os.access(setup, os.X_OK):
+            parser.error("Build the ARE network programs before submitting the grid (missing bin/setup).")
+        configured = subprocess.run([setup, "--print-default-share-cipher"], capture_output=True, text=True)
+        if configured.returncode or configured.stdout.strip() != "aegis-128l":
+            parser.error("Rebuild the ARE network programs with libsodium >= 1.0.19 before submitting AEGIS jobs.")
     fixtures = ROOT / "benchmark-inputs" / "shepherd-v1"
     subprocess.run([sys.executable, ROOT / "scripts/comparison_fixtures.py", "--out", fixtures,
                     "--reuse", "--workloads", "gausssum", "selection", "distinct", "lcb",
                     "--clients", *map(str, SIZES), "--repetitions", "1", "--candidates", "8",
                     "--lcb-dimension", "2", "--bit-width", "8", "--noise-owner", "0"], check=True)
-    ledger_name = "five-paired-common-key.tsv" if args.share_encryption == "common-key" else "five-paired.tsv"
+    cipher = "aegis128l" if args.share_encryption == "common-key" else "sealed-box"
+    ledger_name = f"five-paired-{cipher}-24cpu.tsv"
     jobs = Path("benchmark/phoenix") / ledger_name
     jobs.parent.mkdir(parents=True, exist_ok=True)
     Path("logs").mkdir(exist_ok=True)
-    allocation = ["--partition=cpu-large", "--nodes=1", "--ntasks=1"]
-    if args.account:
-        allocation.extend(["--account", args.account])
-    env = dict(os.environ, SHARES="184", OMP_NUM_THREADS="1", ARE_TIMEOUT_SECONDS=str(48 * 3600),
-               ARE_SHARE_ENCRYPTION=args.share_encryption)
+    env = dict(os.environ, SHARES="184", ARE_SHARE_ENCRYPTION=args.share_encryption)
     current_fixtures = {fixture_path(fixtures, work, n, d, 1).name
                         for n in SIZES for work, d, _ in WORKLOADS}
     with jobs.open("a+", newline="") as ledger:
@@ -65,7 +69,7 @@ def main():
         if not slots:
             print("50 jobs are already in the queue. Run the same command after a slot opens.")
             return 1
-        port = 26000
+        port = 4000
         for n in SIZES:
             for workload, dimension, method in WORKLOADS:
                 base_port = port
@@ -78,8 +82,14 @@ def main():
                 if slots == 0:
                     break
                 fixture = fixture_path(fixtures, workload, n, dimension, 1)
-                memory = 1536 if workload == "lcb" and n == 1024 else 768
-                result = subprocess.run(["sbatch", "--parsable", "--export=ALL", *allocation, "--cpus-per-task=12",
+                memory = 400 if n <= 128 else 740
+                allocation = ["--partition=cpu-large"]
+                if (method == ("bitonic_sort",) and n >= 512) or (workload == "lcb" and n == 1024):
+                    # The relay holds the whole batch in host RAM. Only the large A100 nodes qualify.
+                    allocation = ["--partition=gpu-a100", "--gres=gpu:A100:1"]
+                    memory = 1980 if method == ("bitonic_sort",) and n == 1024 else 1500
+                result = subprocess.run(["sbatch", "--parsable", "--export=ALL", "--account", args.account,
+                                         "--qos=inferno", *allocation, "--nodes=1", "--ntasks=1", "--cpus-per-task=24",
                                          f"--mem={memory}G", "--time=48:00:00", f"--job-name=are-{case}",
                                          "exp.slurm", "--fixture", fixture, "both", str(base_port), *method],
                                         env=env, capture_output=True, text=True)

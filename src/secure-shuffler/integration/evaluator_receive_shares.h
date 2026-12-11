@@ -2,9 +2,24 @@
 
 #include "../crypto.h"
 #include "masked_aggregation.h"
+#include <exception>
 #include <limits>
+#include <omp.h>
 
 namespace secure_shuffler::integration {
+
+// Each byte of a 128-bit wire label has its own aggregate and lookup.
+template<class F>
+void forLabelBytes(F work) {
+    std::array<std::exception_ptr, 16> errors{};
+    #pragma omp parallel for num_threads(std::min(16, omp_get_max_threads())) schedule(static)
+    for (int j = 0; j < 16; ++j) {
+        try { work(j); }
+        catch (...) { errors[j] = std::current_exception(); }
+    }
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
+}
 
 class EvaluatorShareReceiver {
     using Kind = masked_aggregation::Kind;
@@ -53,35 +68,49 @@ public:
     }
 
     void receive(emp::NetIO& relay, const secure_shuffler::Analyzer& analyzer) {
-        for (;;) {
-            uint32_t length;
-            relay.recv_data(&length, sizeof(length));
-            if (length == 0) break;
-            if (length != sizeof(masked_aggregation::Share) + analyzer.overhead())
-                throw std::runtime_error("Unexpected encrypted share length");
-            secure_shuffler::Bytes sealed(length), plain;
-            relay.recv_data(sealed.data(), length);
+        const size_t stride = sizeof(masked_aggregation::Share) + analyzer.overhead();
+        Bytes sealed(masked_aggregation::batch_records * stride);
+        bool end = false;
+        while (!end) {
+            size_t count = 0;
+            while (count < masked_aggregation::batch_records) {
+                uint32_t length;
+                relay.recv_data(&length, sizeof(length));
+                if (length == 0) { end = true; break; }
+                if (length != stride) throw std::runtime_error("Unexpected encrypted share length");
+                relay.recv_data(sealed.data() + count * stride, length);
+                ++count;
+            }
+            if (count == 0) break;
+            Bytes plain;
             {
                 ScopedTimer timer(decrypt_us);
-                plain = analyzer.decrypt(sealed);
+                plain = analyzer.decryptRecords(sealed.data(), stride, count);
             }
             ScopedTimer timer(aggregate_us);
-            masked_aggregation::Share share;
-            memcpy(&share, plain.data(), sizeof(share));
-            auto group = groups_.find({share.kind, share.tag()});
-            if (group == groups_.end()) throw std::runtime_error("Unexpected shuffled share kind or tag");
-            group->second.addShare(share);
-            ++records;
-            input_records += share.kind == Kind::input;
-            payload_bytes += length;
+            for (size_t i = 0; i < count; ++i) {
+                masked_aggregation::Share share;
+                std::memcpy(&share, plain.data() + i * sizeof(share), sizeof(share));
+                auto group = groups_.find({share.kind, share.tag()});
+                if (group == groups_.end()) throw std::runtime_error("Unexpected shuffled share kind or tag");
+                group->second.addShare(share);
+                input_records += share.kind == Kind::input;
+            }
+            records += count;
+            payload_bytes += count * stride;
         }
     }
 
-    masked_aggregation::PairSum unmask(Kind kind, uint64_t tag, const PublicParams& pp) {
+    std::array<masked_aggregation::PairSum, 16> unmaskLabel(Kind kind, uint64_t first_tag, const PublicParams& pp) {
         ScopedTimer timer(aggregate_us);
-        auto bucket = groups_.extract({kind, tag});
-        if (bucket.empty()) throw std::runtime_error("Unexpected aggregate tag");
-        return bucket.mapped().unmask(pp);
+        std::array<decltype(groups_)::node_type, 16> buckets;
+        for (size_t j = 0; j < buckets.size(); ++j) {
+            buckets[j] = groups_.extract({kind, first_tag + j});
+            if (buckets[j].empty()) throw std::runtime_error("Unexpected aggregate tag");
+        }
+        std::array<masked_aggregation::PairSum, 16> sums;
+        forLabelBytes([&](int j) { sums[j] = buckets[j].mapped().unmask(pp); });
+        return sums;
     }
 };
 

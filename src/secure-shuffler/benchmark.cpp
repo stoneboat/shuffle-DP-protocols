@@ -72,7 +72,7 @@ void benchmark(std::size_t count, std::size_t threads, std::size_t size, std::ui
     const auto encrypted = Clock::now();
     for (auto& box : sealed) shuffler.submit(std::move(box));
     const auto submitted = Clock::now();
-    auto shuffled = shuffler.flush();
+    auto shuffled = shuffler.flush(threads);
     const auto permuted = Clock::now();
     parallel_records(count, threads, [&](std::size_t i) { opened[i] = analyzer.decrypt(shuffled.at(i)); });
     const auto decrypted = Clock::now();

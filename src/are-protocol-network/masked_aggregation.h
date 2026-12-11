@@ -25,6 +25,7 @@ struct Share {
     }
 };
 static_assert(sizeof(Share) == sizeof(uint64_t) + 2 + scalar_bytes);
+inline constexpr size_t batch_records = 2048;
 
 using Masks = std::array<Fr, 3>;
 

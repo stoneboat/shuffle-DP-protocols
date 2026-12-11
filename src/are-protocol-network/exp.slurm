@@ -2,7 +2,7 @@
 #SBATCH --partition=cpu-large
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=12
+#SBATCH --cpus-per-task=24
 #SBATCH --mem=100G
 #SBATCH --time=02:00:00
 #SBATCH --output=logs/%x-%j.out
@@ -27,7 +27,8 @@ done
 
 SHARES="${SHARES:-184}"
 output_dir="benchmark/phoenix"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+# Slurm enforces the wall time for the entire job, including both partitions.
+export ARE_TIMEOUT_SECONDS=0
 if [[ "${1:-}" == --fixture ]] && (( $# == 4 || $# == 5 )); then
     fixture_name="${2##*/}"
     name=${fixture_name%.txt}
@@ -71,8 +72,8 @@ NB="${NB:-8}"
 mkdir -p "$output_dir"
 run="$output_dir/$circuit-$clients-$gate_partition-$SLURM_JOB_ID"
 
-printf 'Circuit=%s clients=%s gate_partition=%s K=%s D=%s NB=%s shares=%s omp_threads_per_client=%s\n' \
-    "$circuit" "$clients" "$gate_partition" "$K" "$D" "$NB" "$SHARES" "$OMP_NUM_THREADS"
+printf 'Circuit=%s clients=%s gate_partition=%s K=%s D=%s NB=%s shares=%s\n' \
+    "$circuit" "$clients" "$gate_partition" "$K" "$D" "$NB" "$SHARES"
 setup_options=(
     --circuit "$circuit" --clients "$clients" --partition "$gate_partition"
     --K "$K" --D "$D" --NB "$NB" --shares "$SHARES" --input-owners "$owners_file"

@@ -6,8 +6,14 @@ ARE_DIR  = $(BASE_DIR)/are-protocol
 SHUFFLER_DIR = $(BASE_DIR)/secure-shuffler
 BIN_DIR = bin
 PKG_CONFIG ?= pkg-config
+SODIUM_PREFIX ?= $(firstword $(wildcard $(BASE_DIR)/utils/libsodium/install $(BASE_DIR)/mpc-baseline/.local/MP-SPDZ-source/local))
+ifneq ($(strip $(SODIUM_PREFIX)),)
+SODIUM_CFLAGS ?= -I$(SODIUM_PREFIX)/include
+SODIUM_LIBS ?= -L$(SODIUM_PREFIX)/lib -Wl,-rpath,$(SODIUM_PREFIX)/lib -lsodium
+else
 SODIUM_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libsodium)
 SODIUM_LIBS ?= $(shell $(PKG_CONFIG) --libs libsodium)
+endif
 
 CXX      = g++
 # CHANGED: -I$(EMP_DIR) instead of -I$(EMP_DIR)/include
