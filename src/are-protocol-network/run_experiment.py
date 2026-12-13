@@ -35,7 +35,7 @@ def read_metrics(out, role, prefix):
     return dict(field.split("=", 1) for field in lines[0].split()[1:])
 
 
-def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fixture_id=None):
+def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fixture_id=None, placement=None):
     n, circuit, width, partition, _ = (public / "experiment.txt").read_text().split()
     online = read_metrics(out, "analyzer", "ARE_ONLINE")
     evaluator = read_metrics(out, "analyzer", "P3_ANALYZER")
@@ -44,7 +44,18 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
     direct = sum(int(c["direct_bytes"]) for c in clients)
     ingress = int(relay["ingress_wire_bytes"])
     egress = int(relay["egress_wire_bytes"])
+    if (any(c.get("client_timer") != "process_cpu" for c in clients)
+            or relay.get("ingress_timer") != "process_cpu" or "readers" not in evaluator):
+        raise RuntimeError("Rebuild all ARE binaries to collect process CPU timings")
+    for key in ("payload_bytes", "records"):
+        if sum(int(c[key]) for c in clients) != int(relay[key]) or relay[key] != evaluator[key]:
+            raise RuntimeError(f"Client, relay and evaluator {key} disagree")
+    if sum(int(c["relay_wire_bytes"]) for c in clients) != ingress or ingress - egress != 4 * (int(n) - 1):
+        raise RuntimeError("Inconsistent framed upload sizes")
     row = {
+        "client_timer": "process_cpu", "relay_ingress_timer": relay["ingress_timer"],
+        "relay_readers": relay["readers"], "evaluator_readers": evaluator["readers"],
+        "evaluator_direct_receive_s": evaluator["direct_receive_s"],
         "circuit": circuit, "clients": n, "bit_width": width, "partition": partition,
         "share_encryption": evaluator["share_encryption"],
         "online_wall_seconds": online["wall_seconds"],
@@ -55,6 +66,8 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
         "client_to_relay_bytes": ingress, "relay_to_evaluator_bytes": egress,
         "client_to_evaluator_bytes": direct, "total_communication_bytes": ingress + egress + direct,
     }
+    if placement:
+        row.update(placement)
     if "aggregation" in evaluator:
         row.update(aggregation=evaluator["aggregation"], shares_per_mask=evaluator["shares_per_mask"])
     if "label_ot" in evaluator:
@@ -105,6 +118,7 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
             extra = {"share_encryption": row["share_encryption"], "are_s": clients[i]["are_s"],
                      "encrypt_s": clients[i]["encrypt_s"]}
             extra["client_compute_s"] = f"{float(extra['are_s']) + float(extra['encrypt_s']):.9f}"
+            extra.update(client_timer="process_cpu", client_cpu_s=extra["client_compute_s"])
             if "label_ot" in row:
                 extra["label_ot"] = row["label_ot"]
             if "share_cipher" in row:
@@ -165,6 +179,16 @@ def run(args, fixture=None):
         roles[role] = [args.bin_dir / "client", "--setup", public, "--port", port,
                        "--id", str(c), "--input-file", bits, "-q"]
     env = dict(os.environ, ARE_BENCHMARK_SYNC=str(sync))
+    # Avoid charging idle OpenMP workers for busy-waiting between batches.
+    env["OMP_WAIT_POLICY"] = "PASSIVE"
+    if args.multi_node:
+        import multinode
+        placement = multinode.allocation(n)
+        deadline = time.monotonic() + args.timeout if args.timeout else None
+        info = multinode.run(roles, client_roles, out, sync, env, encryption, placement, deadline, wait_until)
+        collect_results(out, sync, client_roles, csv_path, public, fixture,
+                        args.fixture.stem if fixture else None, info)
+        return
     server_env = env.copy()
     if "SLURM_CPUS_PER_TASK" in env:
         cpus = int(env["SLURM_CPUS_PER_TASK"])
@@ -210,6 +234,7 @@ def run(args, fixture=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--multi-node", action="store_true", help="use the current multi-node Slurm allocation")
     parser.add_argument("--out", type=Path, required=True, help="fresh directory for this run")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--bin-dir", type=Path, default=Path(__file__).resolve().parent / "bin")
@@ -240,7 +265,11 @@ def main():
         if args.fixture:
             fixture = Fixture.read(args.fixture)
             circuit = "select" if fixture.workload == "selection" else fixture.workload
-            with tempfile.TemporaryDirectory(prefix="are-fixture-") as directory:
+            # Shared project storage is visible to all workers. Node-local /tmp is not.
+            parent = args.out.resolve().parent if args.multi_node else None
+            if parent:
+                parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="are-fixture-", dir=parent) as directory:
                 args.inputs_dir = Path(directory)
                 owners = fixture.write_are_inputs(args.inputs_dir)
                 args.setup_options = [

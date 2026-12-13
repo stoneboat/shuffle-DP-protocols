@@ -226,6 +226,7 @@ void test_batches() {
     check(shuffler.flush().empty(), "A new shuffler contained unexpected messages");
 
     for (int count : {1, 2, 7, 64, 0, 3}) {
+        std::vector<std::vector<Bytes>> readers(4);
         std::multiset<Bytes> submitted_messages;
         std::multiset<Bytes> submitted_ciphertexts;
         const Bytes repeated_message = {0, 255, 0, 11};
@@ -234,11 +235,14 @@ void test_batches() {
             // Include duplicate ciphertexts, independently encrypted duplicates, and empty inputs.
             const Bytes message = i % 3 == 2 ? binary_message(i % 5) : repeated_message;
             const Bytes ciphertext = i % 3 == 0 ? repeated_ciphertext : bob.encrypt(message);
-            shuffler.submit(ciphertext, i % 3 == 0 ? "alice" : "bob");
+            if (i % 3 == 0) shuffler.submit(ciphertext, "alice");
+            else readers[i % readers.size()].push_back(ciphertext);
             submitted_messages.insert(message);
             submitted_ciphertexts.insert(ciphertext);
         }
 
+        shuffler.collect(readers);
+        for (const auto& reader : readers) check(reader.empty(), "Reader retained records after collection");
         const auto batch = shuffler.flush();
         check(batch.size() == static_cast<std::size_t>(count), "Batch size changed");
         check(std::multiset<Bytes>(batch.begin(), batch.end()) == submitted_ciphertexts,

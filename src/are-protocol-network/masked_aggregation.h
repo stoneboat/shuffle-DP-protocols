@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net_serialize.h"
+#include "client_timer.h"
 #include <array>
 #include <optional>
 
@@ -56,7 +57,7 @@ void sendPair(Direct& direct, Relay& relay, const EncodedData& first, const Enco
             value.part3.serialize(bytes.data() + G1_SERIAL_SIZE + G2_SERIAL_SIZE, GT_SERIAL_SIZE) != GT_SERIAL_SIZE)
             throw std::runtime_error("Cannot serialize masked BN254 triple");
         {
-            ScopedTimer timer(write_us);
+            ClientTimer timer(write_us);
             direct.send_data(bytes.data(), bytes.size());
         }
         for (auto& remaining : masks) {
@@ -110,12 +111,11 @@ public:
     }
 
     template<typename Direct>
-    void readDirect(Direct& direct, double& aggregate_us) {
+    void readDirect(Direct& direct) {
         if (direct_remaining_ == 0) throw std::runtime_error("Unexpected direct contribution");
         for (auto& sum : sum_.enc) {
             std::array<unsigned char, ENCODED_DATA_SIZE> bytes;
             direct.recv_data(bytes.data(), bytes.size());
-            ScopedTimer timer(aggregate_us);
             EncodedData value;
             if (value.part1.deserialize(bytes.data(), G1_SERIAL_SIZE) != G1_SERIAL_SIZE ||
                 value.part2.deserialize(bytes.data() + G1_SERIAL_SIZE, G2_SERIAL_SIZE) != G2_SERIAL_SIZE ||

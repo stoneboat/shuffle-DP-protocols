@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <future>
+#include <iterator>
 #include <string_view>
 #include <utility>
 
@@ -87,6 +88,17 @@ public:
     // Only the ciphertext is queued. Transport metadata is borrowed for this call.
     void submit(Bytes ciphertext, std::string_view /*sender_metadata*/ = {}) {
         pending_.push_back(std::move(ciphertext));
+    }
+
+    // Pool every reader's boxes before drawing a single global permutation.
+    void collect(std::vector<std::vector<Bytes>>& readers) {
+        auto count = pending_.size();
+        for (const auto& reader : readers) count += reader.size();
+        pending_.reserve(count);
+        for (auto& reader : readers) {
+            std::move(reader.begin(), reader.end(), std::back_inserter(pending_));
+            std::vector<Bytes>().swap(reader);
+        }
     }
 
     std::vector<Bytes> flush(std::size_t workers = 1) {

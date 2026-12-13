@@ -6,6 +6,7 @@
 #include "whole_label.h"
 #include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
+#include <iomanip>
 #include <cstring>
 #include <memory>
 #include <array>
@@ -59,7 +60,7 @@ void sendDirect(emp::NetIO& direct, const T& value, bool boundary, ClientMetrics
     const auto before = direct.counter;
     double elapsed = 0;
     {
-        ScopedTimer timer(elapsed);
+        ClientTimer timer(elapsed);
         direct.send_data(&value, sizeof(value));
     }
     auto& phase = boundary ? metrics.boundary_time_us : metrics.ot_are_time_us;
@@ -73,7 +74,7 @@ void sendDirect(emp::NetIO& direct, const T& value, bool boundary, ClientMetrics
 inline void sendInputs(emp::NetIO& direct, ClientShareSender& relay, const PartitionInfo& pi,
                        const std::string& bits, const std::map<int, emp::block>& labels,
                        emp::block delta, const RabinOTARE& ot, ClientMetrics& metrics) {
-    ScopedTimer timer(metrics.ot_are_time_us);
+    ClientTimer timer(metrics.ot_are_time_us);
     std::map<int, int> choices;
     for (size_t i = 0; i < pi.owned_inputs.size(); ++i) choices[pi.owned_inputs[i]] = bits[i] - '0';
     const auto inputs = inputContributions(pi);
@@ -113,7 +114,7 @@ inline void sendInputs(emp::NetIO& direct, ClientShareSender& relay, const Parti
 inline void sendBoundaries(emp::NetIO& direct, ClientShareSender& relay, const PartitionInfo& pi,
                            std::map<int, emp::block>& labels, emp::block delta, bool consumer_side,
                            const RabinOTARE& ot, ClientMetrics& metrics) {
-    ScopedTimer timer(metrics.boundary_time_us);
+    ClientTimer timer(metrics.boundary_time_us);
     const auto& edges = consumer_side ? pi.boundary_in : pi.boundary_out;
     struct Transfer {
         Encoding enc;
@@ -167,14 +168,12 @@ int main(int argc, char** argv) try {
     const auto pi = readPartition(args.setup, c);
     if (args.base_port < 1 || args.base_port > 65535 || pi.num_clients > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
-    client_noise::supplyInput(args.setup, pi, args.input_bits);
     const auto increments = lcb::readLayout(args.setup / "lcb-increments.txt");
     const bool encodes_noise = increments && std::binary_search(pi.owned_inputs.begin(), pi.owned_inputs.end(),
                                                                  increments->dataBits());
     const size_t extra_bits = encodes_noise ? increments->inputBits() - 2 * increments->dataBits() : 0;
-    if (args.input_bits.size() + extra_bits != pi.owned_inputs.size()
-        || args.input_bits.find_first_not_of("01") != std::string::npos)
-        throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
+    const bool sample_noise = std::filesystem::exists(args.setup / "noise.txt") ||
+                              std::filesystem::exists(args.setup / "gaussian.txt");
     const auto cipher = share_keys::readMode(args.setup) == share_keys::Mode::common_key
         ? secure_shuffler::Client(share_keys::readSessionKey(args.session_key), share_keys::readCipher(args.setup))
         : secure_shuffler::Client(share_keys::readPublicKey(args.setup, args.session_key));
@@ -195,31 +194,29 @@ int main(int argc, char** argv) try {
     if (!start_ns) start_ns = monotonicNanos();
 
     ClientMetrics metrics;
-    if (encodes_noise) {
-        ScopedTimer timer(metrics.input_prepare_us);
-        lcb::encodeNodeNoise(*increments, args.input_bits);
-    }
-
     emp::block delta, mitccrh_seed;
-    emp::block seeds[2];
-    emp::PRG().random_block(seeds, 2);
-    delta = emp::set_bit(seeds[0], 0);
-    mitccrh_seed = seeds[1];
-    if (args.verbose)
-        std::cout << "[Client " << c << "] Delta+seed derived locally." << std::endl;
-
     emp::MITCCRH<8> garble_mitccrh;
-    garble_mitccrh.setS(mitccrh_seed);
-
     std::map<int, emp::block> W0_wire;
-    int n_inputs = (int)pi.owned_inputs.size();
-    emp::PRG input_prg;
-    for (int wire : pi.garbled_inputs) input_prg.random_block(&W0_wire[wire], 1);
+    {
+        ClientTimer timer(metrics.input_prepare_us);
+        if (sample_noise) client_noise::supplyInput(args.setup, pi, args.input_bits);
+        if (args.input_bits.size() + extra_bits != pi.owned_inputs.size()
+            || args.input_bits.find_first_not_of("01") != std::string::npos)
+            throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
+        if (encodes_noise) lcb::encodeNodeNoise(*increments, args.input_bits);
+        emp::block seeds[2];
+        emp::PRG().random_block(seeds, 2);
+        delta = emp::set_bit(seeds[0], 0);
+        mitccrh_seed = seeds[1];
+        garble_mitccrh.setS(mitccrh_seed);
+        emp::PRG input_prg;
+        for (int wire : pi.garbled_inputs) input_prg.random_block(&W0_wire[wire], 1);
+    }
 
     metrics.client_id = c;
     metrics.share_count = pi.shares;
     metrics.num_gates = pi.gate_end - pi.gate_start;
-    metrics.num_input_wires = n_inputs;
+    metrics.num_input_wires = (int)pi.owned_inputs.size();
     metrics.num_boundary_in = (int)pi.boundary_in.size();
     metrics.num_boundary_out = (int)pi.boundary_out.size();
 
@@ -229,7 +226,7 @@ int main(int argc, char** argv) try {
     // ── Phase 1b: Garble gates ──────────────────────────────────────────────
     std::vector<emp::block> garbled_tables;
     {
-        ScopedTimer gt(metrics.garble_time_us);
+        ClientTimer gt(metrics.garble_time_us);
         int ng = pi.gate_end - pi.gate_start;
         for (int gi = 0; gi < ng; gi++) {
             int in0   = pi.gate_data[gi*4 + 0];
@@ -277,9 +274,9 @@ int main(int argc, char** argv) try {
     }
 
     // ── Compute and send OT-ARE encodings for input wires ───────────────────
-    io->flush();
     whole_label::sendInputs(*io, relay, pi, args.input_bits, W0_wire, delta, ot, metrics);
     io->flush();
+    if (shutdown(io->consocket, SHUT_WR) != 0) throw std::runtime_error("Cannot finish direct upload");
     relay.finish();
     const double online_s = double(monotonicNanos() - start_ns) / 1e9;
     metrics.wire_total_bytes = io->counter + relay.wire_bytes();
@@ -289,7 +286,7 @@ int main(int argc, char** argv) try {
         auto result = readExperiment(args.setup);
         result.circuit_gates = pi.num_gates;
         std::ofstream csv(std::filesystem::path(directory) / ("client-" + std::to_string(c) + ".csv"));
-        csv << CSV_HEADER << '\n';
+        csv << std::setprecision(15) << CSV_HEADER << '\n';
         writeCSVRow(csv, result, metrics);
         csv.close();
         if (!csv) throw std::runtime_error("Cannot write client benchmark CSV");

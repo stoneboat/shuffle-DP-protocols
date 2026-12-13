@@ -64,6 +64,14 @@ def run_case(n, partition, port, case_dir, omp):
     a = metrics(alog, "P3_ANALYZER")
     r = metrics((run_dir / "relay.log").read_text(), "P3_RELAY")
     clients = [metrics((run_dir / f"client-{i}.log").read_text(), "P3_CLIENT") for i in range(n)]
+    with (run_dir / "clients.csv").open() as results:
+        timed = list(csv.DictReader(results))
+    if len(timed) != n or any(
+            c["client_timer"] != "process_cpu" or float(c["client_cpu_s"]) < 0 or
+            abs(float(c["client_cpu_s"]) - float(c["are_s"]) - float(c["encrypt_s"])) > 2e-9 or
+            abs(float(c["client_cpu_s"]) - float(c["total_time_us"]) / 1e6) > 2e-6
+            for c in timed):
+        raise ValueError(f"Inconsistent client CPU times in {case_dir}")
     nr = sum(int(c["records"]) for c in clients)
     payload = sum(int(c["payload_bytes"]) for c in clients)
     inputs = int(a["input_records"])

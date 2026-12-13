@@ -36,9 +36,16 @@ if [[ "${1:-}" == --fixture ]] && (( $# == 4 || $# == 5 )); then
     fi
     partitions=("$3")
     if [[ "$3" == both ]]; then partitions=(unbal min_max_in); fi
+    if [[ "${ARE_MULTI_NODE:-0}" == 1 ]]; then
+        # The controller starts three disjoint steps inside this allocation.
+        launcher=(python3 run_experiment.py --multi-node)
+        output_dir="benchmark/phoenix-multinode"
+    else
+        launcher=(srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 run_experiment.py)
+    fi
     status=0
     for partition in "${partitions[@]}"; do
-        srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 run_experiment.py \
+        "${launcher[@]}" \
             --out "$output_dir/$name-$partition-$SLURM_JOB_ID" --fixture-partition "$partition" \
             "${options[@]}" || status=$?
     done

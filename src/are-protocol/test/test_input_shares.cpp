@@ -36,9 +36,8 @@ static PairSum aggregate(const whole_label::Encoding& sender, const whole_label:
     assert(alice.size == 960 && bob.size == 960);
 
     Bucket bucket(kind, 2, shares);
-    double elapsed = 0;
-    bucket.readDirect(bob, elapsed);
-    bucket.readDirect(alice, elapsed);
+    bucket.readDirect(bob);
+    bucket.readDirect(alice);
     expectFailure([&] { bucket.unmask(pp); });
     std::mt19937 rng(42);
     std::shuffle(relay.records.begin(), relay.records.end(), rng);
@@ -114,8 +113,7 @@ int main() {
     Bucket bucket(Kind::boundary, 1, shares);
     for (const auto& record : relay.records) bucket.addShare(record);
     expectFailure([&] { bucket.unmask(ot.getParams()); });
-    double elapsed = 0;
-    bucket.readDirect(direct, elapsed);
+    bucket.readDirect(direct);
     auto sum = bucket.unmask(ot.getParams());
     for (const auto& value : sum.enc)
         assert(value.part1.isZero() && value.part2.isZero() && value.part3.isOne());

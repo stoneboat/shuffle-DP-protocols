@@ -24,7 +24,7 @@ public:
 
     void sendPair(emp::NetIO& direct, const EncodedData& first, const EncodedData& second, uint64_t tag,
                   std::optional<masked_aggregation::XorMask> boundary_mask, int shares, const PublicParams& pp, ClientMetrics& metrics) {
-        ScopedTimer timer(metrics.share_time_us);
+        ClientTimer timer(metrics.share_time_us);
         const auto before = direct.counter + relay_.counter;
         const auto previous_records = records_;
         const double previous_writes = write_us_;
@@ -44,13 +44,14 @@ public:
         const std::uint32_t end = 0;
         relay_.send_data(&end, sizeof(end));
         relay_.flush();
+        if (shutdown(relay_.consocket, SHUT_WR) != 0) throw std::runtime_error("Cannot finish relay upload");
     }
 
     std::uint64_t wire_bytes() const { return relay_.counter; }
 
     void report(int id, const ClientMetrics& metrics, std::uint64_t direct_bytes, double online_s) const {
         const double are_us = metrics.total_time_us() - encryption_us_;
-        std::printf("P3_CLIENT id=%d are_s=%.9f encrypt_s=%.9f online_s=%.9f threads=%d payload_bytes=%" PRIu64
+        std::printf("P3_CLIENT id=%d client_timer=process_cpu are_s=%.9f encrypt_s=%.9f online_s=%.9f threads=%d payload_bytes=%" PRIu64
                     " records=%" PRIu64 " relay_wire_bytes=%" PRIu64 " direct_bytes=%" PRIu64 "\n",
                     id, are_us / 1e6, encryption_us_ / 1e6, online_s, omp_get_max_threads(), payload_bytes_, records_,
                     static_cast<std::uint64_t>(relay_.counter), direct_bytes);
@@ -65,7 +66,7 @@ private:
         const auto stride = static_cast<uint32_t>(width + client_.overhead());
         Bytes boxes;
         {
-            ScopedTimer timer(encryption_us_);
+            ClientTimer timer(encryption_us_);
             boxes = client_.encryptRecords(reinterpret_cast<const unsigned char*>(pending_.data()), width, count);
         }
         frames_.resize(count * (sizeof(stride) + stride));
@@ -76,7 +77,7 @@ private:
             frame += sizeof(stride) + stride;
         }
         {
-            ScopedTimer timer(write_us_);
+            ClientTimer timer(write_us_);
             relay_.send_data(frames_.data(), frames_.size());
         }
         records_ += count;

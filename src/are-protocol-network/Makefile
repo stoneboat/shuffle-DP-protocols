@@ -16,13 +16,12 @@ SODIUM_LIBS ?= $(shell $(PKG_CONFIG) --libs libsodium)
 endif
 
 CXX      = g++
-# CHANGED: -I$(EMP_DIR) instead of -I$(EMP_DIR)/include
-# REMOVED: SSL_DIR include (not needed on most Linux clusters)
+ARCH     ?= native
 CXXFLAGS = -std=c++17 -O2 -fopenmp \
            -I. -I$(ARE_DIR) -I$(ARE_DIR)/ot \
            -I$(MCL_DIR)/include \
            -I$(EMP_DIR)/include \
-           -march=native -maes -mpclmul -mssse3
+           -march=$(ARCH) -maes -mpclmul -mssse3
 
 # Use abspath to ensure the linker finds the absolute path for the rpath
 EMP_RPATH = -Wl,-rpath,$(abspath $(EMP_DIR)/lib)
@@ -31,7 +30,7 @@ EMP_RPATH = -Wl,-rpath,$(abspath $(EMP_DIR)/lib)
 EMP_LIBS = -L$(EMP_DIR)/lib -lemp-tool $(EMP_RPATH) -lcrypto -lpthread
 LDFLAGS = $(MCL_DIR)/lib/libmcl.a $(EMP_LIBS)
 
-HEADERS = net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h lcb_nodes.h distinct_presence.h \
+HEADERS = client_timer.h net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h lcb_nodes.h distinct_presence.h \
           $(ARE_DIR)/gc_protocol.h \
           $(ARE_DIR)/metrics.h \
           $(ARE_DIR)/ot/rabin_ot_are.h \
@@ -47,7 +46,7 @@ HEADERS = net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h 
           $(ARE_DIR)/circuits/build_distinct_elements.h \
           $(ARE_DIR)/circuits/build_distinct_elements_histogram.h
 
-SHUFFLER_HEADERS = $(SHUFFLER_DIR)/crypto.h $(SHUFFLER_DIR)/shuffler.h
+SHUFFLER_HEADERS = $(SHUFFLER_DIR)/integration/parallel_io.h $(SHUFFLER_DIR)/crypto.h $(SHUFFLER_DIR)/shuffler.h
 SHARE_KEYS = share_keys.h $(SHUFFLER_HEADERS)
 TARGETS = setup evaluator client relay
 BIN_TARGETS = $(addprefix $(BIN_DIR)/,$(TARGETS))
