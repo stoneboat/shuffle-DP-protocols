@@ -682,10 +682,9 @@ inline std::vector<int> recvIntVec(IO* io) {
     return v;
 }
 
-inline uint64_t boundaryShareTag(int consumer, int wire, int byte, int num_wires) { return ((uint64_t)consumer * num_wires + wire) * 16 + byte; }
-
-inline uint64_t inputOTTag(int consumer, int wire, int byte, int total_inputs) {
-    return (uint64_t(consumer) * total_inputs + wire) * 16 + byte;
+// The public transfer kind distinguishes input wires from boundary wires.
+inline uint64_t transferTag(int consumer, int wire) {
+    return (uint64_t(consumer) << 32) | uint32_t(wire);
 }
 
 inline std::vector<std::pair<int, int>> inputContributions(const PartitionInfo& part) {
@@ -701,12 +700,6 @@ inline void addOTEncoding(EncodedData& sum, const EncodedData& value) {
     G2::add(sum.part2, sum.part2, value.part2);
     GT::mul(sum.part3, sum.part3, value.part3);
 }
-inline uint32_t packBoundaryMask(const std::vector<int>& bits) {
-    uint32_t mask = 0;
-    for (size_t i = 0; i < bits.size(); i++) mask |= (uint32_t)bits[i] << i;
-    return mask;
-}
-
 // ── PartitionInfo send/recv ─────────────────────────────────────────────────
 
 template<typename IO>

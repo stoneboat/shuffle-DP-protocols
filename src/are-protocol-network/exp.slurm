@@ -18,13 +18,6 @@ for file in bin/setup bin/client bin/evaluator bin/relay; do
         exit 1
     fi
 done
-for file in bin/lookup_12.mmap.bin bin/lookup_20.mmap.bin; do
-    if [[ ! -s "$file" ]]; then
-        echo "Generate the lookup tables first: missing $file" >&2
-        exit 1
-    fi
-done
-
 SHARES="${SHARES:-184}"
 output_dir="benchmark/phoenix"
 # Slurm enforces the wall time for the entire job, including both partitions.

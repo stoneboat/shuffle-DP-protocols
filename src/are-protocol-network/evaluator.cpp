@@ -1,6 +1,7 @@
 #include "net_serialize.h"
 #include "lcb_nodes.h"
 #include "share_keys.h"
+#include "whole_label.h"
 #include "gc_protocol.h"
 #include "../secure-shuffler/integration/evaluator_receive_shares.h"
 #include <iomanip>
@@ -59,47 +60,35 @@ int main(int argc, char** argv) try {
     std::vector<emp::block> garble_seeds(N);
     std::vector<int> output_decode_bits(circuit.out_n, -1);
 
-    StringOTARE ot_decode(8, 4);
-    ot_decode.Setup(/*build_table=*/false);
-    if (!ot_decode.LoadTableMmap("bin/lookup_12.mmap.bin") && !ot_decode.LoadTable("bin/lookup_12.bin"))
-        throw std::runtime_error("Missing input OT lookup table. Run bin/gen_tables first");
-
-    PermXOTARE pxt_decode(8, 4);
-    if (metadata.total_boundary_pins) {
-        pxt_decode.Setup(/*build_table=*/false);
-        if (!pxt_decode.LoadTableMmap("bin/lookup_20.mmap.bin") && !pxt_decode.LoadTable("bin/lookup_20.bin"))
-            throw std::runtime_error("Missing boundary PX lookup table. Run bin/gen_tables first");
-    }
+    RabinOTARE ot;
+    ot.Setup();
     double boundary_decode_us = 0;
     secure_shuffler::integration::EvaluatorShareReceiver batch(parts);
+    std::map<uint64_t, whole_label::Ciphertexts<16>> input_payloads;
+    std::map<uint64_t, whole_label::Ciphertexts<32>> boundary_payloads;
     using masked_aggregation::Kind;
-    using secure_shuffler::integration::forLabelBytes;
-    const auto& pp = ot_decode.getParams();
+    const auto& pp = ot.getParams();
     auto receive_boundary = [&](int consumer, int wire) {
-        uint8_t diff0[16], diff1[16];
-        const auto sums = batch.unmaskLabel(Kind::boundary, boundaryShareTag(consumer, wire, 0, circuit.num_wires), pp);
+        const auto tag = transferTag(consumer, wire);
+        const auto sum = batch.unmaskLabel(Kind::boundary, tag, pp);
         ScopedTimer timer(boundary_decode_us);
-        forLabelBytes([&](int j) {
-            const auto& sum = sums[j];
-            std::vector<int> mask(16);
-            for (int bit = 0; bit < 16; bit++) mask[bit] = (sum.mask >> bit) & 1;
-            auto [first, second] = pxt_decode.DecodeAggregated(sum.enc[0], sum.enc[1], mask);
-            if (first.empty() || second.empty()) throw std::runtime_error("Boundary ARE decode failed");
-            diff0[j] = bitsToUint8(first);
-            diff1[j] = bitsToUint8(second);
-        });
-        BoundaryTransferResult transfer{};
-        memcpy(&transfer.xor_diff_0, diff0, 16);
-        memcpy(&transfer.xor_diff_1, diff1, 16);
-        boundary_transfers[{consumer, wire}] = transfer;
+        const auto rows = whole_label::xorMask(whole_label::decode<32>(sum.enc, boundary_payloads.at(tag), tag),
+                                               sum.mask);
+        auto& transfer = boundary_transfers[{consumer, wire}];
+        std::memcpy(&transfer.xor_diff_0, rows.data(), 16);
+        std::memcpy(&transfer.xor_diff_1, rows.data() + 16, 16);
     };
 
     const uint64_t start_ns = waitForBenchmarkStart("evaluator");
     for (int c = 0; c < N; c++) {
         auto* io = sockets[c].get();
         auto read_boundary = [&](int consumer, int wire) {
-            for (int j = 0; j < 16; ++j)
-                batch.readDirect(*io, Kind::boundary, boundaryShareTag(consumer, wire, j, circuit.num_wires));
+            const auto tag = transferTag(consumer, wire);
+            batch.readDirect(*io, Kind::boundary, tag);
+            if (consumer == c) {
+                auto& payload = boundary_payloads[tag];
+                io->recv_data(&payload, sizeof(payload));
+            }
         };
         if (args.verbose)
             std::cout << "[Evaluator] Processing client " << c << "..." << std::endl;
@@ -121,9 +110,14 @@ int main(int argc, char** argv) try {
             if (recvInt(io) != wire) throw std::runtime_error("Unexpected output wire");
             output_decode_bits[wire - circuit.out_base] = recvBool(io);
         }
-        for (auto [wire, consumer] : inputContributions(parts[c]))
-            for (int j = 0; j < 16; ++j)
-                batch.readDirect(*io, Kind::input, inputOTTag(consumer, wire, j, circuit.total_inputs));
+        for (auto [wire, consumer] : inputContributions(parts[c])) {
+            const auto tag = transferTag(consumer, wire);
+            batch.readDirect(*io, Kind::input, tag);
+            if (consumer == c) {
+                auto& payload = input_payloads[tag];
+                io->recv_data(&payload, sizeof(payload));
+            }
+        }
     }
 
     batch.receive(relay, analyzer);
@@ -136,23 +130,17 @@ int main(int argc, char** argv) try {
         std::cout << "[Evaluator] All client data received. Decoding + evaluating..." << std::endl;
 
     // ── Phase 2: Decode OT-ARE to get input labels ──────────────────────────
-    int total_inputs = circuit.total_inputs;
     double input_decode_us = 0;
     std::vector<std::vector<emp::block>> eva_inputs(N);
     for (int c = 0; c < N; ++c) {
         eva_inputs[c].resize(parts[c].garbled_inputs.size());
         for (size_t i = 0; i < parts[c].garbled_inputs.size(); ++i) {
             int wire = parts[c].garbled_inputs[i];
-            uint8_t bytes[16];
-            const auto sums = batch.unmaskLabel(Kind::input, inputOTTag(c, wire, 0, total_inputs), pp);
+            const auto tag = transferTag(c, wire);
+            const auto sum = batch.unmaskLabel(Kind::input, tag, pp);
             ScopedTimer timer(input_decode_us);
-            forLabelBytes([&](int j) {
-                const auto& sum = sums[j];
-                auto decoded = ot_decode.DecodeAggregated(sum.enc[0], sum.enc[1]);
-                if (decoded.empty()) throw std::runtime_error("Shuffled input ARE decode failed");
-                bytes[j] = bitsToUint8(decoded);
-            });
-            memcpy(&eva_inputs[c][i], bytes, sizeof(bytes));
+            const auto label = whole_label::decode<16>(sum.enc, input_payloads.at(tag), tag);
+            std::memcpy(&eva_inputs[c][i], label.data(), label.size());
         }
     }
 
@@ -175,7 +163,7 @@ int main(int argc, char** argv) try {
             for (size_t i = 0; i < parts[c].garbled_inputs.size(); ++i)
                 eva_wires[parts[c].garbled_inputs[i]] = eva_inputs[c][i];
             for (int w : parts[c].output_wires)
-                if (w < total_inputs) source_wires[w] = eva_wires[w];
+                if (w < circuit.total_inputs) source_wires[w] = eva_wires[w];
             eva->mitccrh.renew_ks(0);
             for (auto& [wire_id, producer] : parts[c].boundary_in) {
                 auto label = source_wires[wire_id];
@@ -219,6 +207,7 @@ int main(int argc, char** argv) try {
 
     const double decode_s = (boundary_decode_us + input_decode_us) / 1e6;
     std::cout << "P3_ANALYZER aggregation=scalar_masks shares_per_mask=" << circuit.shares;
+    std::cout << " label_ot=whole";
     std::cout << " share_encryption=" << share_keys::name(encryption);
     std::cout << " share_cipher=" << analyzer.cipherName() << " threads=" << omp_get_max_threads();
     if (metadata.circuit_name == "lcb") {

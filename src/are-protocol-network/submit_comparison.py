@@ -45,7 +45,7 @@ def main():
                     "--clients", *map(str, SIZES), "--repetitions", "1", "--candidates", "8",
                     "--lcb-dimension", "2", "--bit-width", "8", "--noise-owner", "0"], check=True)
     cipher = "aegis128l" if args.share_encryption == "common-key" else "sealed-box"
-    ledger_name = f"five-paired-{cipher}-24cpu.tsv"
+    ledger_name = f"five-paired-{cipher}-24cpu-whole.tsv"
     jobs = Path("benchmark/phoenix") / ledger_name
     jobs.parent.mkdir(parents=True, exist_ok=True)
     Path("logs").mkdir(exist_ok=True)

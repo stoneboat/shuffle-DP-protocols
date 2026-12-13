@@ -1,4 +1,5 @@
 #include "../../are-protocol-network/masked_aggregation.h"
+#include "../../are-protocol-network/whole_label.h"
 #include <random>
 
 using namespace masked_aggregation;
@@ -21,16 +22,17 @@ static void expectFailure(F f) {
     throw std::runtime_error("Expected invalid aggregation to fail");
 }
 
-static PairSum aggregate(const SenderEncoding& sender, const ReceiverEncoding& receiver,
-                         std::optional<uint32_t> a, std::optional<uint32_t> b, int shares, const PublicParams& pp) {
+static PairSum aggregate(const whole_label::Encoding& sender, const whole_label::Encoding& receiver,
+                         std::optional<XorMask> a, std::optional<XorMask> b,
+                         int shares, const PublicParams& pp) {
     const Kind kind = a ? Kind::boundary : Kind::input;
     emp::MemIO alice, bob;
     Relay relay;
     double write_us = 0;
-    sendPair(alice, relay, sender.enc1, sender.enc2, 713, a, shares, pp, write_us);
-    sendPair(bob, relay, receiver.enc1, receiver.enc2, 713, b, shares, pp, write_us);
+    sendPair(alice, relay, sender[0], sender[1], 713, a, shares, pp, write_us);
+    sendPair(bob, relay, receiver[0], receiver[1], 713, b, shares, pp, write_us);
     const size_t lists = a ? 7 : 6;
-    assert(relay.records.size() == lists * 2 * shares);
+    assert(relay.records.size() == 2 * lists * shares);
     assert(alice.size == 960 && bob.size == 960);
 
     Bucket bucket(kind, 2, shares);
@@ -52,33 +54,52 @@ static PairSum aggregate(const SenderEncoding& sender, const ReceiverEncoding& r
         ++counts.at(record.coordinate);
         bucket.addShare(record);
     }
-    for (size_t i = 0; i < lists; ++i) assert(counts[i] == 2 * shares);
+    for (size_t i = 0; i < lists; ++i)
+        assert(counts[i] == 2 * shares);
     expectFailure([&] { bucket.addShare(relay.records.front()); });
     return bucket.unmask(pp);
 }
 
-int main() {
-    StringOTARE ot(8, 4);
+static void checkWholeLabels() {
+    using namespace whole_label;
+    if (sodium_init() < 0) throw std::runtime_error("Cannot initialize libsodium");
+    RabinOTARE ot;
     ot.Setup();
-    const std::vector<int> first{1,0,1,0,1,0,0,1}, second{0,1,0,1,0,1,1,0};
-    for (int choice : {0, 1}) for (int shares : {2, 3, 184}) {
-        auto sender = ot.EncodeSender(first, second);
-        auto receiver = ot.EncodeReceiver(choice);
-        auto sum = aggregate(sender, receiver, std::nullopt, std::nullopt, shares, ot.getParams());
-        assert(ot.DecodeAggregated(sum.enc[0], sum.enc[1]) == (choice ? second : first));
-    }
-    PermXOTARE pxt(2, 4);
-    pxt.Setup();
-    for (int choice : {0, 1}) for (int shares : {2, 184}) {
-        auto sender = pxt.EncodeSender({0,1}, {1,0});
-        auto receiver = pxt.EncodeReceiver(choice, {1,1}, {0,0});
-        auto sum = aggregate(sender.ot_enc, receiver.ot_enc, packBoundaryMask(sender.r),
-                             packBoundaryMask(receiver.s_concat), shares, ot.getParams());
-        std::vector<int> mask(4);
-        for (int i = 0; i < 4; ++i) mask[i] = (sum.mask >> i) & 1;
-        assert(pxt.DecodeAggregated(sum.enc[0], sum.enc[1], mask) == pxt.Decode(sender, receiver));
-    }
+    constexpr int shares = 184;
+    const auto first = emp::makeBlock(0x1234, 0x5678);
+    const auto second = emp::makeBlock(0x90ab, 0xcdef);
+    for (int choice : {0, 1}) {
+        Ciphertexts<16> payload;
+        auto sender = encodeSender<16>(ot, {bytes(first), bytes(second)}, 713, payload);
+        auto receiver = encodeReceiver(ot, choice);
+        auto sum = aggregate(sender, receiver,
+                             std::nullopt, std::nullopt, shares, ot.getParams());
+        assert(decode<16>(sum.enc, payload, 713) == bytes(choice ? second : first));
+        expectFailure([&] { decode<16>(sum.enc, payload, 714); });
+        for (auto& slot : payload) slot.back() ^= 1;
+        expectFailure([&] { decode<16>(sum.enc, payload, 713); });
+        for (unsigned char j = 0; j < 2; ++j)
+            payload[j] = derive<16>(RabinOTARE::DecodeElement(sum.enc[j]), 713, j);
+        expectFailure([&] { decode<16>(sum.enc, payload, 713); });
 
+        Boundary mask, hashes;
+        fillAREPrivateBytes(mask.data(), mask.size());
+        fillAREPrivateBytes(hashes.data(), hashes.size());
+        const auto regular = concatenate(first, second);
+        const auto swapped = concatenate(second, first);
+        Ciphertexts<32> rows;
+        sender = encodeSender<32>(ot, {xorMask(regular, mask), xorMask(swapped, mask)}, 713, rows);
+        receiver = encodeReceiver(ot, choice);
+        sum = aggregate(sender, receiver,
+                        mask, hashes, shares, ot.getParams());
+        assert(xorMask(decode<32>(sum.enc, rows, 713), sum.mask) == xorMask(choice ? swapped : regular, hashes));
+    }
+}
+
+int main() {
+    checkWholeLabels();
+    RabinOTARE ot;
+    ot.Setup();
     EncodedData identity;
     identity.part1.clear();
     identity.part2.clear();
@@ -86,9 +107,11 @@ int main() {
     emp::MemIO direct;
     Relay relay;
     double write_us = 0;
-    expectFailure([&] { sendPair(direct, relay, identity, identity, 1, std::nullopt, 0, ot.getParams(), write_us); });
-    sendPair(direct, relay, identity, identity, 1, 0, 2, ot.getParams(), write_us);
-    Bucket bucket(Kind::boundary, 1, 2);
+    expectFailure([&] { sendPair(direct, relay, identity, identity, 1, std::nullopt, 0,
+                                 ot.getParams(), write_us); });
+    constexpr int shares = 2;
+    sendPair(direct, relay, identity, identity, 1, XorMask{}, shares, ot.getParams(), write_us);
+    Bucket bucket(Kind::boundary, 1, shares);
     for (const auto& record : relay.records) bucket.addShare(record);
     expectFailure([&] { bucket.unmask(ot.getParams()); });
     double elapsed = 0;
@@ -96,6 +119,6 @@ int main() {
     auto sum = bucket.unmask(ot.getParams());
     for (const auto& value : sum.enc)
         assert(value.part1.isZero() && value.part2.isZero() && value.part3.isOne());
-    assert(sum.mask == 0);
+    assert(sum.mask == XorMask{});
     std::cout << "Masked input and boundary aggregation checks passed\n";
 }

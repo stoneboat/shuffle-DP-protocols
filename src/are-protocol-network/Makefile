@@ -49,7 +49,7 @@ HEADERS = net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h 
 
 SHUFFLER_HEADERS = $(SHUFFLER_DIR)/crypto.h $(SHUFFLER_DIR)/shuffler.h
 SHARE_KEYS = share_keys.h $(SHUFFLER_HEADERS)
-TARGETS = setup evaluator client relay gen_tables
+TARGETS = setup evaluator client relay
 BIN_TARGETS = $(addprefix $(BIN_DIR)/,$(TARGETS))
 
 all: $(BIN_TARGETS)
@@ -60,10 +60,10 @@ $(BIN_DIR):
 $(BIN_DIR)/setup: setup.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/evaluator: evaluator.cpp $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
+$(BIN_DIR)/evaluator: evaluator.cpp whole_label.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/client: client.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
+$(BIN_DIR)/client: client.cpp whole_label.h $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/relay: $(SHUFFLER_DIR)/integration/relay.cpp $(SHUFFLER_HEADERS) | $(BIN_DIR)
@@ -72,8 +72,8 @@ $(BIN_DIR)/relay: $(SHUFFLER_DIR)/integration/relay.cpp $(SHUFFLER_HEADERS) | $(
 $(BIN_DIR)/gen_tables: gen_tables.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
-$(BIN_DIR)/test_input_shares: $(ARE_DIR)/test/test_input_shares.cpp $(HEADERS) | $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
+$(BIN_DIR)/test_input_shares: $(ARE_DIR)/test/test_input_shares.cpp whole_label.h $(HEADERS) | $(BIN_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/test_distinct: $(ARE_DIR)/test/test_distinct.cpp $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)

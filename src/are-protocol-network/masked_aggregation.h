@@ -28,6 +28,7 @@ static_assert(sizeof(Share) == sizeof(uint64_t) + 2 + scalar_bytes);
 inline constexpr size_t batch_records = 2048;
 
 using Masks = std::array<Fr, 3>;
+using XorMask = std::array<unsigned char, scalar_bytes>;
 
 inline void applyMask(EncodedData& value, const Masks& masks, const PublicParams& pp) {
     EncodedData pad;
@@ -39,7 +40,7 @@ inline void applyMask(EncodedData& value, const Masks& masks, const PublicParams
 
 template<typename Direct, typename Relay>
 void sendPair(Direct& direct, Relay& relay, const EncodedData& first, const EncodedData& second,
-              uint64_t tag, std::optional<uint32_t> boundary_mask, int shares,
+              uint64_t tag, std::optional<XorMask> boundary_mask, int shares,
               const PublicParams& pp, double& write_us) {
     if (shares < 2) throw std::invalid_argument("Expected at least two shares per mask");
     Share record{};
@@ -73,23 +74,20 @@ void sendPair(Direct& direct, Relay& relay, const EncodedData& first, const Enco
         }
     }
     if (boundary_mask) {
-        record.payload.fill(0);
-        uint32_t remaining = *boundary_mask;
-        for (int i = 0; i < shares; ++i) {
-            uint32_t part = remaining;
-            if (i + 1 < shares) {
-                fillAREPrivateBytes(reinterpret_cast<unsigned char*>(&part), sizeof(part));
-                remaining ^= part;
-            }
-            memcpy(record.payload.data(), &part, sizeof(part));
+        auto remaining = *boundary_mask;
+        for (int i = 1; i < shares; ++i) {
+            fillAREPrivateBytes(record.payload.data(), record.payload.size());
+            for (size_t j = 0; j < record.payload.size(); ++j) remaining[j] ^= record.payload[j];
             relay.send_data(&record, sizeof(record));
         }
+        record.payload = remaining;
+        relay.send_data(&record, sizeof(record));
     }
 }
 
 struct PairSum {
     std::array<EncodedData, 2> enc;
-    uint32_t mask = 0;
+    XorMask mask{};
 };
 
 class Bucket {
@@ -134,12 +132,7 @@ public:
         if (coordinate >= remaining_.size() || remaining_[coordinate] == 0)
             throw std::runtime_error("Unexpected mask share coordinate or count");
         if (coordinate == xor_list) {
-            uint32_t part;
-            memcpy(&part, share.payload.data(), sizeof(part));
-            if (std::any_of(share.payload.begin() + sizeof(part), share.payload.end(),
-                            [](unsigned char byte) { return byte != 0; }))
-                throw std::runtime_error("Invalid XOR share padding");
-            sum_.mask ^= part;
+            for (size_t i = 0; i < share.payload.size(); ++i) sum_.mask[i] ^= share.payload[i];
         } else {
             Fr part;
             if (part.deserialize(share.payload.data(), scalar_bytes) != scalar_bytes)

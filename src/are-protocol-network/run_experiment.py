@@ -57,6 +57,8 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
     }
     if "aggregation" in evaluator:
         row.update(aggregation=evaluator["aggregation"], shares_per_mask=evaluator["shares_per_mask"])
+    if "label_ot" in evaluator:
+        row["label_ot"] = evaluator["label_ot"]
     if "share_cipher" in evaluator:
         row.update(share_cipher=evaluator["share_cipher"], evaluator_threads=evaluator["threads"])
     if "forward_s" in relay:
@@ -103,6 +105,8 @@ def collect_results(out, sync, client_roles, csv_path, public, fixture=None, fix
             extra = {"share_encryption": row["share_encryption"], "are_s": clients[i]["are_s"],
                      "encrypt_s": clients[i]["encrypt_s"]}
             extra["client_compute_s"] = f"{float(extra['are_s']) + float(extra['encrypt_s']):.9f}"
+            if "label_ot" in row:
+                extra["label_ot"] = row["label_ot"]
             if "share_cipher" in row:
                 extra["share_cipher"] = row["share_cipher"]
             if "online_s" in clients[i]:

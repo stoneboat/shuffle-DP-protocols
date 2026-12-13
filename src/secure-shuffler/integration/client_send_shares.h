@@ -23,7 +23,7 @@ public:
     }
 
     void sendPair(emp::NetIO& direct, const EncodedData& first, const EncodedData& second, uint64_t tag,
-                  std::optional<uint32_t> boundary_mask, int shares, const PublicParams& pp, ClientMetrics& metrics) {
+                  std::optional<masked_aggregation::XorMask> boundary_mask, int shares, const PublicParams& pp, ClientMetrics& metrics) {
         ScopedTimer timer(metrics.share_time_us);
         const auto before = direct.counter + relay_.counter;
         const auto previous_records = records_;

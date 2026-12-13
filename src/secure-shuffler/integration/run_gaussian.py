@@ -38,15 +38,11 @@ def metrics(log, prefix):
     return dict(field.split("=", 1) for field in lines[0].split()[1:])
 
 
-def run_case(n, partition, port, case_dir, table_dir, omp):
+def run_case(n, partition, port, case_dir, omp):
     assignments, owners, expected, noise, output_width = input_fixture(n)
     case_dir.mkdir()
     owner_file = case_dir / "input-owners.txt"
     owner_file.write_text(" ".join(map(str, owners)) + "\n")
-    lookup = case_dir / "bin"
-    lookup.mkdir()
-    for name in ("lookup_12.mmap.bin", "lookup_20.mmap.bin"):
-        (lookup / name).symlink_to(table_dir / name)
     inputs = case_dir / "inputs"
     inputs.mkdir()
     for i, bits in enumerate(assignments):
@@ -73,7 +69,7 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
     inputs = int(a["input_records"])
     boundaries = int(a["boundary_records"])
     if partition == "unbal":
-        expected_inputs = sum(1 if owner == 0 else 2 for owner in owners) * 16 * 6 * SHARES
+        expected_inputs = sum(1 if owner == 0 else 2 for owner in owners) * 6 * SHARES
         if inputs != expected_inputs or boundaries != 0:
             raise ValueError(f"Wrong input or boundary count for one garbler; see {case_dir}")
     ingress = sum(int(c["relay_wire_bytes"]) for c in clients)
@@ -81,12 +77,12 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
     cipher = a.get("share_cipher", a["share_encryption"])
     record_size = {"aegis-128l": 90, "sealed-box": 90, "xchacha20-poly1305": 82,
                    "xsalsa20-poly1305": 82, "common-key": 82}[cipher]
-    if (inputs + boundaries != nr or inputs % (16 * 6 * SHARES) or
+    if (inputs + boundaries != nr or inputs % (6 * SHARES) or
             ingress != int(r["ingress_wire_bytes"]) or ingress != payload + 4 * (nr + n) or
             egress != payload + 4 * (nr + 1) or
             int(r["records"]) != nr or int(a["records"]) != nr or
             int(r["payload_bytes"]) != payload or int(a["payload_bytes"]) != payload or
-            boundaries < 0 or boundaries % (32 * 7 * SHARES) or
+            boundaries < 0 or boundaries % (2 * 7 * SHARES) or
             (partition == "topo_bal" and boundaries == 0) or
             payload != nr * record_size):
         raise ValueError(f"Share counts or byte totals disagree; see {case_dir}")
@@ -108,16 +104,11 @@ def run_case(n, partition, port, case_dir, table_dir, omp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path, help="fresh run directory")
-    parser.add_argument("--table-dir", required=True, type=Path, help="existing lookup mmap files")
     parser.add_argument("--clients", type=int, nargs="+", choices=[2, 4, 8], default=[2, 4, 8])
     parser.add_argument("--partitions", nargs="+", choices=["topo_bal", "unbal"], default=["topo_bal", "unbal"])
     parser.add_argument("--base-port", type=int, default=26500)
     parser.add_argument("--omp", type=int, default=2, choices=[1, 2])
     args = parser.parse_args()
-    table_dir = args.table_dir.resolve()
-    for name in ("lookup_12.mmap.bin", "lookup_20.mmap.bin"):
-        if not (table_dir / name).is_file():
-            parser.error(f"Missing {table_dir/name}")
     for role in ("setup", "relay", "client", "evaluator"):
         if not os.access(BIN / role, os.X_OK):
             parser.error(f"Build {BIN/role} first")
@@ -128,7 +119,7 @@ def main():
         writer = None
         for partition in args.partitions:
             for n in args.clients:
-                row = run_case(n, partition, port, out / f"{partition}-{n}", table_dir, args.omp)
+                row = run_case(n, partition, port, out / f"{partition}-{n}", args.omp)
                 if writer is None:
                     writer = csv.DictWriter(f, fieldnames=row, lineterminator="\n")
                     writer.writeheader()

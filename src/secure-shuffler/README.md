@@ -105,24 +105,14 @@ export PKG_CONFIG_PATH=/usr/local/pace-apps/manual/packages/anaconda3/2023.03/li
 make -j2 -C src/are-protocol-network MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
 ```
 
-Setup writes the public partition and share encryption mode. For a common-key run the launcher privately gives the same fresh key to the evaluator and each honest client at startup. Each client sends its masked triples over its existing evaluator connection in public partition order. Each plaintext share contains an 8-byte tag, a 1-byte input/boundary identifier, a 1-byte coordinate and a 32-byte payload. The seventh boundary coordinate holds an independently shared 32-bit XOR mask with zero padding. The shuffler permutes the flat batch once. Restricting a uniform permutation to each disjoint coordinate list gives independent uniform orders for those lists. The evaluator combines the direct triples by tag and cancels the sums of their masks after receiving the shuffled shares. The common-key AEGIS-128L record uses a 16-byte random nonce and a 32-byte authentication tag, for 90 bytes per record. Sealed boxes use 90 bytes. Each hop adds a 4-byte length prefix. The timing window includes client encoding through decoding the result.
-
-Set `tables` to the directory containing `lookup_12.mmap.bin` and `lookup_20.mmap.bin`. To create them if needed:
-
-```bash
-make -C src/are-protocol-network bin/gen_tables MCL_DIR="$MCL_DIR" EMP_DIR="$EMP_DIR"
-tables=$(mktemp -d)
-mkdir "$tables/bin"
-src/are-protocol-network/bin/gen_tables "$tables"
-tables="$tables/bin"
-```
+Setup writes the public partition and share encryption mode. For a common-key run the launcher privately gives the same fresh key to the evaluator and each honest client at startup. Each client sends its masked triples over its existing evaluator connection in public partition order. Each plaintext share contains an 8-byte tag, a 1-byte input/boundary identifier, a 1-byte coordinate and a 32-byte payload. The seventh boundary coordinate holds an independently shared 256-bit XOR mask for the two boundary rows. The shuffler permutes the flat batch once. Restricting a uniform permutation to each disjoint coordinate list gives independent uniform orders for those lists. The evaluator combines the direct triples by tag and cancels the sums of their masks after receiving the shuffled shares. The common-key AEGIS-128L record uses a 16-byte random nonce and a 32-byte authentication tag, for 90 bytes per record. Sealed boxes use 90 bytes. Each hop adds a 4-byte length prefix. The timing window includes client encoding through decoding the result.
 
 Run the six configurations in order with Python 3. Each run starts an evaluator/analyzer, a shuffler, and one real ARE client process per party. The harness writes an `--input-owners` file with one client ID per input wire, supplies each client its own test bits in wire order, checks the decoded output, and reconciles the record and byte counts. Client 0 supplies the fixed noise and constant for this test. For manual runs supply the ownership file and exactly the owned bits to each client. Select an unused local port range with `--base-port` (each case starts 32 ports after the previous one).
 
 ```bash
 work=$(mktemp -d)
 python3 src/secure-shuffler/integration/run_gaussian.py \
-  --table-dir "$tables" --out "$work/run" --base-port 27400 \
+  --out "$work/run" --base-port 27400 \
   --clients 2 4 8 --partitions topo_bal unbal --omp 2
 ```
 

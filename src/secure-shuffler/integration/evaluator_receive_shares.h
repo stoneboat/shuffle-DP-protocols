@@ -2,24 +2,9 @@
 
 #include "../crypto.h"
 #include "masked_aggregation.h"
-#include <exception>
 #include <limits>
-#include <omp.h>
 
 namespace secure_shuffler::integration {
-
-// Each byte of a 128-bit wire label has its own aggregate and lookup.
-template<class F>
-void forLabelBytes(F work) {
-    std::array<std::exception_ptr, 16> errors{};
-    #pragma omp parallel for num_threads(std::min(16, omp_get_max_threads())) schedule(static)
-    for (int j = 0; j < 16; ++j) {
-        try { work(j); }
-        catch (...) { errors[j] = std::current_exception(); }
-    }
-    for (const auto& error : errors)
-        if (error) std::rethrow_exception(error);
-}
 
 class EvaluatorShareReceiver {
     using Kind = masked_aggregation::Kind;
@@ -55,11 +40,9 @@ public:
         for (const auto& part : parts) {
             const int c = part.client_id;
             for (int wire : part.garbled_inputs)
-                for (int j = 0; j < 16; ++j)
-                    add(Kind::input, inputOTTag(c, wire, j, circuit.total_inputs), owners.at(wire) == c ? 1 : 2);
+                add(Kind::input, transferTag(c, wire), owners.at(wire) == c ? 1 : 2);
             for (const auto& edge : part.boundary_in)
-                for (int j = 0; j < 16; ++j)
-                    add(Kind::boundary, boundaryShareTag(c, edge.first, j, circuit.num_wires), 2);
+                add(Kind::boundary, transferTag(c, edge.first), 2);
         }
     }
 
@@ -101,16 +84,11 @@ public:
         }
     }
 
-    std::array<masked_aggregation::PairSum, 16> unmaskLabel(Kind kind, uint64_t first_tag, const PublicParams& pp) {
+    masked_aggregation::PairSum unmaskLabel(Kind kind, uint64_t tag, const PublicParams& pp) {
         ScopedTimer timer(aggregate_us);
-        std::array<decltype(groups_)::node_type, 16> buckets;
-        for (size_t j = 0; j < buckets.size(); ++j) {
-            buckets[j] = groups_.extract({kind, first_tag + j});
-            if (buckets[j].empty()) throw std::runtime_error("Unexpected aggregate tag");
-        }
-        std::array<masked_aggregation::PairSum, 16> sums;
-        forLabelBytes([&](int j) { sums[j] = buckets[j].mapped().unmask(pp); });
-        return sums;
+        auto bucket = groups_.extract({kind, tag});
+        if (bucket.empty()) throw std::runtime_error("Unexpected aggregate tag");
+        return bucket.mapped().unmask(pp);
     }
 };
 
