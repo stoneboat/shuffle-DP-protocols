@@ -1,8 +1,6 @@
 #include "net_serialize.h"
 #include "lcb_nodes.h"
-#include "share_keys.h"
 #include "whole_label.h"
-#include "gc_protocol.h"
 #include "../secure-shuffler/integration/evaluator_receive_shares.h"
 #include <iomanip>
 #include <iostream>
@@ -11,7 +9,6 @@
 
 struct EvaluatorArgs {
     std::filesystem::path setup;
-    std::filesystem::path session_key;
     int base_port = 12345;
     std::string relay_host = "127.0.0.1";
     bool verbose = true;
@@ -22,7 +19,6 @@ static EvaluatorArgs parseArgs(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--setup" && i + 1 < argc) a.setup = argv[++i];
-        else if (arg == "--session-key-file" && i + 1 < argc) a.session_key = argv[++i];
         else if ((arg == "--port" || arg == "-p") && i + 1 < argc) a.base_port = std::stoi(argv[++i]);
         else if (arg == "--relay-host" && i + 1 < argc) a.relay_host = argv[++i];
         else if (arg == "-q") a.verbose = false;
@@ -37,7 +33,6 @@ int main(int argc, char** argv) try {
     const auto public_setup = args.setup / "public";
     const auto metadata = readExperiment(public_setup);
     const auto nodes = lcb::readLayout(public_setup / "lcb-nodes.txt");
-    const auto increments = lcb::readLayout(public_setup / "lcb-increments.txt");
     const int N = metadata.n_clients;
     if (args.base_port < 1 || args.base_port > 65535 || N > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
@@ -45,8 +40,7 @@ int main(int argc, char** argv) try {
     parts.reserve(N);
     for (int c = 0; c < N; ++c) parts.push_back(readPartition(public_setup, c));
     const auto& circuit = parts.front();
-    const auto encryption = share_keys::readMode(public_setup);
-    const auto analyzer = share_keys::loadAnalyzer(encryption, args.setup, args.session_key);
+    const secure_shuffler::ShareCipher analyzer(secure_shuffler::SessionKey::read(std::cin));
 
     using namespace secure_shuffler::integration;
     using masked_aggregation::Kind;
@@ -63,7 +57,8 @@ int main(int argc, char** argv) try {
     std::vector<emp::block> garble_seeds(N);
     std::vector<int> output_decode_bits(circuit.out_n, -1);
     std::vector<std::vector<emp::block>> eva_inputs(N);
-    std::vector<std::vector<BoundaryTransferResult>> boundary_transfers(N);
+    struct BoundaryRows { emp::block xor_diff_0, xor_diff_1; };
+    std::vector<std::vector<BoundaryRows>> boundary_transfers(N);
     std::vector<std::vector<whole_label::Ciphertexts<16>>> input_payloads(N);
     std::vector<std::vector<whole_label::Ciphertexts<32>>> boundary_payloads(N);
     struct Transfer { int client; size_t slot; Kind kind; uint64_t tag; };
@@ -212,7 +207,6 @@ int main(int argc, char** argv) try {
     }
 
     if (nodes) output_bits = lcb::prefixesFromNodes(*nodes, output_bits);
-    else if (increments) output_bits = lcb::decodePrefixes(*increments, output_bits);
     const uint64_t end_ns = start_ns ? monotonicNanos() : 0;
     const double evaluate_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - eval_start).count();
     if (start_ns)
@@ -222,12 +216,8 @@ int main(int argc, char** argv) try {
 
     std::cout << "P3_ANALYZER aggregation=scalar_masks shares_per_mask=" << circuit.shares;
     std::cout << " label_ot=whole";
-    std::cout << " share_encryption=" << share_keys::name(encryption);
-    std::cout << " share_cipher=" << analyzer.cipherName() << " threads=" << omp_get_max_threads();
-    if (metadata.circuit_name == "lcb") {
-        const char* circuit_name = increments ? "noisy_increments" : "fenwick";
-        std::cout << " lcb_circuit=" << (nodes ? "fenwick_nodes" : circuit_name);
-    }
+    std::cout << " share_encryption=common-key share_cipher=aegis-128l threads=" << omp_get_max_threads();
+    if (nodes) std::cout << " lcb_circuit=fenwick_nodes";
     std::cout << " readers=" << sockets.workers << " direct_receive_s=" << direct_receive_s
               << " decrypt_s=" << batch.decrypt_us / 1e6
               << " aggregate_s=" << batch.aggregate_us / 1e6 << " decode_s=" << decode_s

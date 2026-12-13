@@ -1,3 +1,4 @@
+mod client;
 mod distinct;
 mod fixture;
 mod selection;
@@ -105,47 +106,6 @@ impl Workload {
             _ => 0,
         }
     }
-}
-
-// Each invocation models a different client. Its upload contains only its own compact list.
-fn encrypt_client(
-    pk: &CompactPublicKey,
-    row: &[u32],
-    workload: Workload,
-    noise: &[i64],
-) -> Result<Vec<u8>> {
-    let mut list = CompactCiphertextList::builder(pk);
-    match workload {
-        Workload::Selection(d) => {
-            if row.len() != d || row.iter().any(|&x| x > 1) {
-                return Err("expected a binary vote vector".into());
-            }
-            list.extend(row.iter().map(|&value| value == 1));
-            for &code in noise {
-                list.push(u8::try_from(code)?);
-            }
-        }
-        Workload::Gaussian { bits, limit } => sums::pack(
-            &mut list,
-            row,
-            bits,
-            noise,
-            sums::gaussian_noise_bits(limit),
-        ),
-        Workload::Lcb {
-            bits, word_bits, ..
-        } => sums::pack(&mut list, row, bits, noise, word_bits),
-        Workload::Distinct(_) => {
-            if row.len() != 1 {
-                return Err("expected one byte per distinct client".into());
-            }
-            list.push(u8::try_from(row[0])?);
-            for &code in noise {
-                list.push(i8::try_from(code)?);
-            }
-        }
-    }
-    Ok(bincode::serialize(&list.build_packed())?)
 }
 
 fn unpack(wire: &[u8], expected: usize) -> Result<tfhe::CompactCiphertextListExpander> {
@@ -299,7 +259,7 @@ impl KeyHolder {
 
 // One final ciphertext tests addition, equality, comparison and conditional selection together.
 fn smoke(holder: &KeyHolder, pk: &CompactPublicKey) -> Result<()> {
-    let encrypt = |n| encrypt_client(pk, &[n], Workload::Distinct(Method::Bitonic), &[]);
+    let encrypt = |n| client::encrypt(pk, &[n], Workload::Distinct(Method::BytePresence), &[]);
     let a: FheUint8 = unpack(&encrypt(3)?, 1)?
         .get(0)?
         .ok_or("missing first input")?;
@@ -337,7 +297,7 @@ fn run_case(
     for (id, row) in case.rows.iter().enumerate() {
         let t = Instant::now();
         let offsets = case.client_noise(id);
-        uploads.push(encrypt_client(pk, row, workload, offsets)?);
+        uploads.push(client::encrypt(pk, row, workload, offsets)?);
         encryption.push(t.elapsed().as_secs_f64());
     }
     let upload_total: usize = uploads.iter().map(Vec::len).sum();
@@ -416,7 +376,7 @@ fn run_case(
 
 fn client_cases(n: usize) -> [(usize, Workload); 3] {
     [
-        (n, Workload::Distinct(Method::Bitonic)),
+        (n, Workload::Distinct(Method::BytePresence)),
         (n, Workload::Selection(4)),
         (n, Workload::Selection(8)),
     ]
@@ -436,10 +396,7 @@ fn main() -> Result<()> {
             };
             (methods, rest)
         }
-        rest if rest.first().is_some_and(|s| s == "fixtures") => {
-            (&[Method::Bitonic, Method::BytePresence][..], rest)
-        }
-        rest => (&[Method::Bitonic][..], rest),
+        rest => (&[Method::BytePresence][..], rest),
     };
     let cases = match options {
         [kind, files @ ..] if kind == "fixtures" && !files.is_empty() => files
@@ -454,7 +411,7 @@ fn main() -> Result<()> {
                     vec![(n.parse()?, Workload::Selection(d.parse()?))]
                 }
                 [kind, n] if kind == "distinct" => {
-                    vec![(n.parse()?, Workload::Distinct(Method::Bitonic))]
+                    vec![(n.parse()?, Workload::Distinct(Method::BytePresence))]
                 }
                 _ => return Err(usage.into()),
             };

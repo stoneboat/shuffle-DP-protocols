@@ -15,8 +15,7 @@ static std::string evaluate(const emp::BristolFormat& circuit, const std::string
 }
 
 static void check(int rounds, int dimension, int width) {
-    const lcb::Layout layout(rounds, dimension, width);
-    std::unique_ptr<emp::BristolFormat> circuit(lcb::buildCircuit(layout));
+    const auto layout = lcb::Layout::forRelease(rounds, dimension, width);
     std::unique_ptr<emp::BristolFormat> nodes(lcb::buildNodeCircuit(layout));
     std::unique_ptr<emp::BristolFormat> original;
     if (rounds <= 8) original.reset(buildLinearContextualCircuit(rounds, dimension, width));
@@ -40,7 +39,7 @@ static void check(int rounds, int dimension, int width) {
             const auto [x, z] = cases[pattern];
             noise[i] = z;
             lcb::appendBits(data_bits, x, width);
-            lcb::appendBits(node_bits, noise[i], width);
+            lcb::appendBits(node_bits, noise[i], layout.noise_width);
             totals[c] += x;
             int64_t prefix = totals[c];
             for (int node = round; node; node &= node - 1)
@@ -51,16 +50,15 @@ static void check(int rounds, int dimension, int width) {
         if (bits.size() != size_t(nodes->n1) || lcb::prefixesFromNodes(layout, evaluate(*nodes, bits)) != expected)
             throw std::runtime_error("Noisy Fenwick nodes disagree with prefix reference");
         if (original) {
-            const auto old = evaluate(*original, bits);
+            std::string old_bits = data_bits;
+            for (int value : noise) lcb::appendBits(old_bits, value, width);
+            const auto old = evaluate(*original, old_bits);
             const int old_width = original->n3 / layout.values;
             for (int i = 0; i < layout.values; ++i)
                 if (lcb::readSigned(old, i * old_width, old_width) !=
                     lcb::readSigned(expected, i * layout.prefix_width, layout.prefix_width))
                     throw std::runtime_error("Fenwick circuit disagrees with prefix reference");
         }
-        lcb::encodeNodeNoise(layout, bits);
-        if (bits.size() != size_t(circuit->n1) || lcb::decodePrefixes(layout, evaluate(*circuit, bits)) != expected)
-            throw std::runtime_error("LCB increments disagree with prefix reference");
     }
 }
 

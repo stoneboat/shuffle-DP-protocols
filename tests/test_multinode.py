@@ -35,8 +35,7 @@ class MultiNodeTest(unittest.TestCase):
                 self.assertIn(f"--nodes={multinode.nodes_needed(n, 24)}", cmd)
                 self.assertIn(f"--ntasks={multinode.nodes_needed(n, 24)}", cmd)
                 self.assertIn("--ntasks-per-node=1", cmd)
-                self.assertIn("--export=ALL,ARE_MULTI_NODE=1", cmd)
-                first = int(cmd[cmd.index("both") + 1])
+                first = int(cmd[cmd.index("exp.slurm") + 2])
                 used = set(range(first, first + 2 * n + 1))
                 self.assertFalse(ports.intersection(used))
                 self.assertLess(max(used), 32768)
@@ -50,6 +49,9 @@ class MultiNodeTest(unittest.TestCase):
                 patch("subprocess.run") as run, patch("builtins.print") as log:
             self.assertEqual(submit_multinode.main(), 0)
             self.assertIn("--nodes=3", log.call_args.args[0])
+            self.assertEqual(log.call_count, 4)
+            self.assertIn("byte_presence", str(log.call_args_list))
+            self.assertNotIn("bitonic_sort", str(log.call_args_list))
             run.assert_not_called()
 
 

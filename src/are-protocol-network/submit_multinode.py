@@ -7,11 +7,21 @@ import subprocess
 import sys
 
 from multinode import nodes_needed
-from submit_comparison import NETWORK, ROOT, SIZES, WORKLOADS, fixture_path
 
+NETWORK = Path(__file__).resolve().parent
+ROOT = NETWORK.parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from fixtures.comparison import fixture_path
 
-CASES = {method[0] if method else work: (work, dimension, method)
-         for work, dimension, method in WORKLOADS}
+SIZES = (8, 16, 32, 64, 128, 256, 512, 1024)
+CASES = {
+    "gausssum": ("gausssum", 0, ()),
+    "selection": ("selection", 8, ()),
+    "byte_presence": ("distinct", 0, ("byte_presence",)),
+    "lcb": ("lcb", 2, ()),
+    "bitonic_sort": ("distinct", 0, ("bitonic_sort",)),
+}
+DEFAULT_CASES = ("gausssum", "selection", "byte_presence", "lcb")
 
 
 def request(case, clients, cpus, partition, limit, account):
@@ -24,17 +34,17 @@ def request(case, clients, cpus, partition, limit, account):
     # Disjoint 2N+1-port ranges for the grid, even when ranks share a host.
     port = (10000 + len(CASES) * sum(2 * n + 1 for n in SIZES if n < clients)
             + list(CASES).index(case) * (2 * clients + 1))
-    return ["sbatch", "--parsable", "--export=ALL,ARE_MULTI_NODE=1", f"--account={account}",
+    return ["sbatch", "--parsable", f"--account={account}",
             "--qos=inferno", f"--partition={pool}", f"--nodes={nodes}", f"--ntasks={nodes}",
             "--ntasks-per-node=1", f"--cpus-per-task={cpus}", f"--mem={memory}",
             f"--time={limit}", f"--job-name=multi-{case}-n{clients}",
-            "exp.slurm", "--fixture", str(fixture), "both", str(port), *method]
+            "exp.slurm", str(fixture), str(port), *method]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clients", type=int, nargs="+", choices=SIZES, default=[8])
-    parser.add_argument("--circuits", nargs="+", choices=CASES, default=["gausssum"])
+    parser.add_argument("--circuits", nargs="+", choices=CASES, default=DEFAULT_CASES)
     parser.add_argument("--partition", choices=["cpu-small", "cpu-medium"])
     parser.add_argument("--cpus", type=int, choices=[24, 32], default=24)
     parser.add_argument("--time", default="01:00:00")
@@ -54,20 +64,19 @@ def main():
             if not os.access(Path("bin") / exe, os.X_OK):
                 parser.error(f"Build the network programs first (missing bin/{exe}).")
         for _, _, cmd in cases:
-            fixture = Path(cmd[cmd.index("--fixture") + 1])
+            fixture = Path(cmd[cmd.index("exp.slurm") + 1])
             if not fixture.is_file():
                 parser.error(f"Missing shared fixture {fixture}")
         active = subprocess.check_output(["squeue", "--me", "--array", "--noheader", "--format=%i"], text=True)
         if len(active.splitlines()) + len(cases) > 50:
             parser.error("This submission would exceed 50 jobs. Select fewer cases.")
-    env = dict(os.environ, SHARES="184", ARE_SHARE_ENCRYPTION="common-key", ARE_MULTI_NODE="1")
     failed = False
     for case, n, cmd in cases:
         if args.test_only:
             cmd[1] = "--test-only"
         print(shlex.join(cmd), flush=True)
         if args.submit or args.test_only:
-            result = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE)
+            result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE)
             if result.returncode:
                 failed = True
                 if args.submit:

@@ -129,7 +129,7 @@ fn parse(contents: &str, path: &Path) -> Result<Case> {
         "selection" if (2..=256).contains(&d) && n <= (u32::MAX - 255) as usize => {
             Workload::Selection(d)
         }
-        "distinct" if d == 0 && n.is_power_of_two() => Workload::Distinct(Method::Bitonic),
+        "distinct" if d == 0 && n.is_power_of_two() => Workload::Distinct(Method::BytePresence),
         "gausssum" if d == 0 => {
             let limit = n as u128 * u128::from(max_value);
             if bits(limit) > 61 {

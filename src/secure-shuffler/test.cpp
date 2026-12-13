@@ -5,6 +5,7 @@
 #include <exception>
 #include <iostream>
 #include <set>
+#include <limits>
 #include <map>
 #include <algorithm>
 #include <stdexcept>
@@ -12,9 +13,9 @@
 
 namespace {
 
-using secure_shuffler::Analyzer;
+using secure_shuffler::ShareCipher;
 using secure_shuffler::Bytes;
-using secure_shuffler::Client;
+using secure_shuffler::SessionKey;
 using secure_shuffler::Shuffler;
 
 void check(bool passed, const char* message) {
@@ -31,27 +32,7 @@ Bytes binary_message(std::size_t size) {
     return data;
 }
 
-void test_encryption() {
-    Analyzer analyzer;
-    const auto public_key = analyzer.public_key();
-    Client alice(public_key);
-    Client bob(public_key);
-
-    for (std::size_t size : {0, 1, 16, 255, 256, 257, 4096, 65537}) {
-        const Bytes message = binary_message(size);
-        const Bytes first = alice.encrypt(message);
-        const Bytes second = alice.encrypt(message);
-        const Bytes third = bob.encrypt(message);
-        check(first.size() == message.size() + crypto_box_SEALBYTES, "Unexpected sealed-box size");
-        check(first != second && first != third && second != third,
-              "Independent encryptions of the same message produced equal ciphertexts");
-        check(analyzer.decrypt(first) == message && analyzer.decrypt(second) == message
-                  && analyzer.decrypt(third) == message,
-              "Decryption did not recover the input bytes");
-    }
-}
-
-void expect_rejection(Analyzer& analyzer, const Bytes& invalid, const char* failure) {
+void expect_rejection(ShareCipher& analyzer, const Bytes& invalid, const char* failure) {
     try {
         (void)analyzer.decrypt(invalid);
     } catch (const std::invalid_argument&) {
@@ -60,35 +41,13 @@ void expect_rejection(Analyzer& analyzer, const Bytes& invalid, const char* fail
     throw std::runtime_error(failure);
 }
 
-void test_rejection() {
-    Analyzer analyzer;
-    Analyzer different_analyzer;
-    Client client(analyzer.public_key());
-    const Bytes original = client.encrypt(binary_message(256));
-    check(!original.empty(), "Encryption returned an empty envelope");
-    expect_rejection(different_analyzer, original, "Decryption accepted the wrong key");
-    expect_rejection(analyzer, {}, "Decryption accepted an empty envelope");
-    Bytes truncated = original;
-    truncated.pop_back();
-    expect_rejection(analyzer, truncated, "Decryption accepted a truncated envelope");
-    for (std::size_t offset : {std::size_t(0), std::size_t(crypto_box_PUBLICKEYBYTES), original.size() - 1}) {
-        Bytes tampered = original;
-        tampered[offset] ^= 1;
-        expect_rejection(analyzer, tampered, "Decryption accepted a corrupted envelope");
-    }
-    check(analyzer.decrypt(original) == binary_message(256),
-          "Valid decryption failed after rejection of a malformed envelope");
-}
-
-void test_common_key(secure_shuffler::CommonCipher cipher) {
-    secure_shuffler::detail::initialize_sodium();
-    secure_shuffler::SessionKey key, other;
-    crypto_aead_xchacha20poly1305_ietf_keygen(key.bytes.data());
-    crypto_aead_xchacha20poly1305_ietf_keygen(other.bytes.data());
-    const auto nonce_size = secure_shuffler::nonceBytes(cipher);
-    Client alice(key, cipher), bob(key, cipher);
-    Analyzer analyzer(key, cipher), wrong_session(other, cipher);
-    for (const auto& message : {Bytes{}, binary_message(42)}) {
+void test_encryption() {
+    const auto key = SessionKey::generate();
+    const auto nonce_size = secure_shuffler::nonce_bytes;
+    ShareCipher alice(key), bob(key), analyzer(key), wrong_session(SessionKey::generate());
+    expect_rejection(analyzer, {}, "Decryption accepted an empty record");
+    for (std::size_t size : {0, 1, 16, 42, 255, 256, 257, 4096, 65537}) {
+        const auto message = binary_message(size);
         const auto first = alice.encrypt(message);
         const auto second = alice.encrypt(message);
         const auto third = bob.encrypt(message);
@@ -113,32 +72,25 @@ void test_common_key(secure_shuffler::CommonCipher cipher) {
     constexpr std::size_t count = 2049, width = 42;
     const std::size_t stride = width + alice.overhead();
     const Bytes messages = binary_message(count * width);
-    auto boxes = alice.encryptRecords(messages.data(), width, count);
-    check(boxes.size() == count * stride, "Incorrect batch framing");
-    check(analyzer.decryptRecords(boxes.data(), stride, count) == messages, "Batch round trip failed");
+    auto ciphertexts = alice.encryptRecords(messages.data(), width, count);
+    check(ciphertexts.size() == count * stride, "Incorrect batch framing");
+    check(analyzer.decryptRecords(ciphertexts.data(), stride, count) == messages, "Batch round trip failed");
     std::set<Bytes> nonces;
     for (std::size_t i = 0; i < count; ++i) {
-        const auto* box = boxes.data() + i * stride;
-        nonces.emplace(box, box + nonce_size);
+        const auto* record = ciphertexts.data() + i * stride;
+        nonces.emplace(record, record + nonce_size);
         Bytes opened(width);
-        const auto* body = box + nonce_size;
+        const auto* body = record + nonce_size;
         const auto body_size = stride - nonce_size;
-        int rc;
-        if (cipher == secure_shuffler::CommonCipher::aegis128l)
-            rc = crypto_aead_aegis128l_decrypt(opened.data(), nullptr, nullptr, body, body_size,
-                                               nullptr, 0, box, key.bytes.data());
-        else if (cipher == secure_shuffler::CommonCipher::xsalsa)
-            rc = crypto_secretbox_open_easy(opened.data(), body, body_size, box, key.bytes.data());
-        else
-            rc = crypto_aead_xchacha20poly1305_ietf_decrypt(opened.data(), nullptr, nullptr, body, body_size,
-                                                            nullptr, 0, box, key.bytes.data());
+        int rc = crypto_aead_aegis128l_decrypt(opened.data(), nullptr, nullptr, body, body_size,
+                                                nullptr, 0, record, key.bytes.data());
         check(rc == 0 && std::equal(opened.begin(), opened.end(), messages.begin() + i * width),
               "Individual batch record could not be authenticated by libsodium");
     }
     check(nonces.size() == count, "Repeated nonce within batch");
-    boxes[(count / 2) * stride] ^= 1;
+    ciphertexts[(count / 2) * stride] ^= 1;
     try {
-        (void)analyzer.decryptRecords(boxes.data(), stride, count);
+        (void)analyzer.decryptRecords(ciphertexts.data(), stride, count);
     } catch (const std::invalid_argument&) {
         return;
     }
@@ -190,17 +142,17 @@ void test_parallel_batch() {
     constexpr std::uint32_t count = 2 * secure_shuffler::detail::min_worker_records;
     Shuffler relay;
     for (std::uint32_t i = 0; i < count; ++i) {
-        Bytes box(sizeof(i));
-        std::memcpy(box.data(), &i, sizeof(i));
-        relay.submit(std::move(box));
+        Bytes record(sizeof(i));
+        std::memcpy(record.data(), &i, sizeof(i));
+        relay.submit(std::move(record));
     }
     std::vector<bool> seen(count);
     const auto shuffled = relay.flush(3);
     check(shuffled.size() == count, "Parallel shuffle changed count");
-    for (const auto& box : shuffled) {
+    for (const auto& record : shuffled) {
         std::uint32_t id;
-        check(box.size() == sizeof(id), "Parallel shuffle changed record size");
-        std::memcpy(&id, box.data(), sizeof(id));
+        check(record.size() == sizeof(id), "Parallel shuffle changed record size");
+        std::memcpy(&id, record.data(), sizeof(id));
         check(id < count && !seen[id], "Parallel shuffle corrupted or repeated a record");
         seen[id] = true;
     }
@@ -219,9 +171,8 @@ void test_wide_shuffle_indices() {
 }
 
 void test_batches() {
-    Analyzer analyzer;
-    Client alice(analyzer.public_key());
-    Client bob(analyzer.public_key());
+    const auto key = SessionKey::generate();
+    ShareCipher alice(key), bob(key), analyzer(key);
     Shuffler shuffler;
     check(shuffler.flush().empty(), "A new shuffler contained unexpected messages");
 
@@ -261,10 +212,6 @@ void test_batches() {
 int main() {
     try {
         test_encryption();
-        test_rejection();
-        test_common_key(secure_shuffler::default_cipher);
-        test_common_key(secure_shuffler::CommonCipher::xchacha);
-        test_common_key(secure_shuffler::CommonCipher::xsalsa);
         test_three_element_permutations();
         test_wide_shuffle_indices();
         test_bucket_distribution();

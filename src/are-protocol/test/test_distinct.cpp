@@ -1,5 +1,5 @@
 #include "gc_protocol.h"
-#include "distinct_presence.h"
+#include "circuits/build_distinct_byte_presence.h"
 #include <iostream>
 #include <memory>
 #include <random>

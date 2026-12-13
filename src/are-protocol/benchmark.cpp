@@ -9,6 +9,7 @@
 //   ./benchmark results.csv 2     # run only experiment set 2
 
 #include "gc_protocol.h"
+#include "circuits/build_distinct_byte_presence.h"
 #include "noise.h"
 #include <fstream>
 #include <cmath>
@@ -550,12 +551,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ── Experiment 20: Distinct Elements, k=4, noise_bits=8, vary N ─────────
-    // Shuffle DP distinct-element counting: bitonic sort + adjacent-unique + popcount + Laplace noise.
+    // ── Experiment 20: Distinct Elements, k=8, noise_bits=8, vary N ─────────
+    // Shuffle DP distinct-element counting: byte presence + popcount + Laplace noise.
     // User values uniform in [0, 2^K). Noise ~ Lap(1/ε), clamped to signed NB-bit
     // two's complement and written LSB-first into wires [N*K, N*K+NB).
     if (only_exp == 0 || only_exp == 20) {
-        const int K = 4, NB = 8;
+        const int K = 8, NB = 8;
         const double epsilon = 1.0;
         std::cout << "\n=== Exp 20: Distinct Elements (k=" << K << ", noise_bits=" << NB
                   << ", eps=" << epsilon << "), vary N ===" << std::endl;
@@ -564,7 +565,7 @@ int main(int argc, char** argv) {
         const int max_val = (1 << K) - 1;
 
         for (int n : {2, 4, 8, 16, 32}) {
-            auto* circ = buildDistinctElementsCircuit(n, K, NB);
+            auto* circ = buildDistinctBytePresence(n, NB);
             std::string circ_name = "distinct-N" + std::to_string(n) + "k" + std::to_string(K) + "_nb" + std::to_string(NB);
             std::cout << "  [" << circ_name << ": " << circ->num_gate << " gates, " << (circ->n1 + circ->n2) << " inputs, " << circ->n3 << " output bits]" << std::endl;
 
@@ -594,7 +595,7 @@ int main(int argc, char** argv) {
     }
 
     // ── Experiment 21: Distinct Elements HISTOGRAM, k=4, noise_bits=8, vary N ─
-    // Same task and noise as exp 20 but using the histogram circuit (no sort).
+    // Four-bit histogram comparison.
     // One extra input wire at [N*K + NB] is the constant-1 that in-circuit NOTs use.
     if (only_exp == 0 || only_exp == 21) {
         const int K = 4, NB = 8;

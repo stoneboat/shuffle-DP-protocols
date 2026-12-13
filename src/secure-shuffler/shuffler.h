@@ -90,7 +90,7 @@ public:
         pending_.push_back(std::move(ciphertext));
     }
 
-    // Pool every reader's boxes before drawing a single global permutation.
+    // Pool every reader's ciphertexts before drawing a single global permutation.
     void collect(std::vector<std::vector<Bytes>>& readers) {
         auto count = pending_.size();
         for (const auto& reader : readers) count += reader.size();

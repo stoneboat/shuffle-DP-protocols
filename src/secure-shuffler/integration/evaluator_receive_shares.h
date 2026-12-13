@@ -102,12 +102,12 @@ public:
         });
     }
 
-    void receive(emp::NetIO& relay, const secure_shuffler::Analyzer& analyzer) {
+    void receive(emp::NetIO& relay, const ShareCipher& analyzer) {
         using masked_aggregation::Share;
         const size_t stride = sizeof(Share) + analyzer.overhead();
         const size_t frame = sizeof(uint32_t) + stride;
         constexpr size_t capacity = 32768;
-        Bytes framed(capacity * frame), sealed(capacity * stride);
+        Bytes framed(capacity * frame), ciphertexts(capacity * stride);
         // The public partitions fix the exact record count. Read full blocks
         // from the single shuffled stream and still check every frame and tag.
         while (records < expected_records_) {
@@ -121,9 +121,9 @@ public:
                     uint32_t length;
                     std::memcpy(&length, src, sizeof(length));
                     if (length != stride) throw std::runtime_error("Unexpected encrypted share length");
-                    std::memcpy(sealed.data() + i * stride, src + sizeof(length), stride);
+                    std::memcpy(ciphertexts.data() + i * stride, src + sizeof(length), stride);
                 }
-                plain = analyzer.decryptRecords(sealed.data(), stride, count);
+                plain = analyzer.decryptRecords(ciphertexts.data(), stride, count);
             }
             ScopedTimer timer(aggregate_us);
             parallelFor(count, [&](size_t i) {

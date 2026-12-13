@@ -1,4 +1,4 @@
-"""Optional cleartext equivalence check against the original ARE Boolean circuits."""
+"""Optional cleartext equivalence check against the current ARE Boolean circuits."""
 import argparse
 import csv
 from pathlib import Path

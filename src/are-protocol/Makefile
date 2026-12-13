@@ -21,7 +21,7 @@ CIRCUIT_HEADERS = circuits/build_and_chain.h circuits/build_bitonic_sort.h \
                   circuits/build_dp_selection.h circuits/build_sequential_sum.h \
                   circuits/build_tree_sum.h circuits/build_tree_mechanism.h \
                   circuits/build_linear_contextual.h \
-                  circuits/build_distinct_elements.h
+                  circuits/build_distinct_elements.h circuits/build_distinct_byte_presence.h
 HEADERS = ot/rabin_ot_are.h ot/string_ot_are.h ot/permxor_are.h metrics.h gc_protocol.h $(CIRCUIT_HEADERS)
 
 TARGETS = rabin_ot_are string_ot_are permxor_are gc_emp_are benchmark

@@ -1,5 +1,6 @@
-// Optional cleartext cross-check using the original ARE circuit builders and evaluator.
+// Optional cleartext cross-check using the current ARE circuit builders and evaluator.
 #include "gc_protocol.h"
+#include "circuits/build_distinct_byte_presence.h"
 
 #include <algorithm>
 #include <array>
@@ -65,7 +66,7 @@ int main() {
             appendBits(bits, 8, values[i]);
         }
         appendBits(bits, 8, static_cast<unsigned>(laplace) & 255U);
-        const auto circuit = buildDistinctElementsCircuit(clients, 8, 8);
+        const auto circuit = buildDistinctBytePresence(clients, 8);
         const int raw = evaluate(std::unique_ptr<emp::BristolFormat>(circuit), bits, true);
         const int normalized = raw + 1;
         const std::set<int> unique(values.begin(), values.begin() + clients);

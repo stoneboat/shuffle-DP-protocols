@@ -56,14 +56,14 @@ def stop(children):
             child.wait()
 
 
-def run(roles, client_roles, out, sync, env, encryption, placement, deadline, wait_until):
+def run(roles, client_roles, out, sync, env, placement, deadline, wait_until):
     evaluator, relay, workers, cpus = placement
     evaluator_ip, relay_ip = map(socket.gethostbyname, (evaluator, relay))
     # Server compute budgets stay fixed even on nodes with more client slots.
     server_threads = min(cpus, 24)
     env = dict(env, OMP_NUM_THREADS=str(server_threads))
     plan = {"evaluator": evaluator, "relay": relay, "workers": workers,
-            "cpus": cpus, "clients": len(client_roles), "encryption": encryption,
+            "cpus": cpus, "clients": len(client_roles),
             "evaluator_ip": evaluator_ip, "relay_ip": relay_ip}
     (out / "placement.json").write_text(json.dumps(plan, indent=2) + "\n")
     with (out / "clients.json").open("x") as file:
@@ -73,9 +73,7 @@ def run(roles, client_roles, out, sync, env, encryption, placement, deadline, wa
         "analyzer": step([evaluator], cpus) + roles["analyzer"] + ["--relay-host", relay_ip],
         "workers": step(workers, cpus) + ["--input=all", sys.executable, Path(__file__).resolve(), out],
     }
-    key = os.urandom(32) if encryption == "common-key" else None
-    if key:
-        commands["analyzer"].extend(["--session-key-file", "-"])
+    key = os.urandom(16)
     children = {}
     try:
         for role, command in commands.items():
@@ -85,10 +83,9 @@ def run(roles, client_roles, out, sync, env, encryption, placement, deadline, wa
                     stdin=subprocess.DEVNULL if role == "relay" else subprocess.PIPE)
         # Separate srun steps keep both the key and the start signal off the relay.
         with children["analyzer"].stdin as pipe:
-            if key:
-                pipe.write(key)
+            pipe.write(key)
         with children["workers"].stdin as pipe:
-            pipe.write((key.hex() if key else "-").encode() + b"\n")
+            pipe.write(key.hex().encode() + b"\n")
             pipe.flush()
             del key
             ready = [sync / "evaluator.ready"] + [sync / f"node-{i}.ready" for i in range(len(workers))]
@@ -118,8 +115,8 @@ def worker(out):
     if len(cores) < len(commands):
         raise RuntimeError(f"{host} has only {len(cores)} allocated CPUs for {len(commands)} clients")
     header = sys.stdin.buffer.readline()
-    key = bytes.fromhex(header.decode()) if plan["encryption"] == "common-key" else None
-    if (key is None and header != b"-\n") or (key is not None and len(key) != 32):
+    key = bytes.fromhex(header.decode())
+    if len(key) != 16:
         raise ValueError("Invalid worker initialization")
     children = {}
     with tempfile.TemporaryDirectory(prefix="are-sync-", dir="/tmp") as directory:
@@ -129,16 +126,13 @@ def worker(out):
             for offset, command in enumerate(commands):
                 role = f"client-{start + offset}"
                 command.extend(["--host", plan["evaluator_ip"], "--relay-host", plan["relay_ip"]])
-                if key:
-                    command.extend(["--session-key-file", "-"])
                 with (out / f"{role}.log").open("x") as log:
                     children[role] = subprocess.Popen(
                         ["taskset", "-c", str(cores[offset]), *command], env=env,
                         stdout=log, stderr=subprocess.STDOUT,
-                        stdin=subprocess.PIPE if key else subprocess.DEVNULL)
-                if key:
-                    with children[role].stdin as pipe:
-                        pipe.write(key)
+                        stdin=subprocess.PIPE)
+                with children[role].stdin as pipe:
+                    pipe.write(key)
             del key
             wait_until(lambda: all((local / f"{role}.ready").is_file() for role in children), children, None)
             (out / "sync" / f"node-{rank}.ready").touch()

@@ -1,5 +1,6 @@
-// Evaluate public bit inputs using the original ARE builders and Boolean evaluator.
+// Evaluate public bit inputs using the current ARE builders and Boolean evaluator.
 #include "gc_protocol.h"
+#include "circuits/build_distinct_byte_presence.h"
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -15,7 +16,7 @@ int main(int argc, char** argv) {
     if (workload == "selection")
         circuit.reset(buildSelectionCircuit(n, d, 8));
     else if (workload == "distinct")
-        circuit.reset(buildDistinctElementsCircuit(n, 8, 8));
+        circuit.reset(buildDistinctBytePresence(n, 8));
     else
         throw std::invalid_argument("unknown workload");
 

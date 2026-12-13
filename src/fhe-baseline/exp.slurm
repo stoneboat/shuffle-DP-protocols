@@ -20,4 +20,4 @@ fi
 export RAYON_NUM_THREADS="$SLURM_CPUS_PER_TASK"
 mkdir -p benchmark/phoenix
 srun --cpu-bind=threads "$binary" "benchmark/phoenix/tfhe-$SLURM_JOB_ID" \
-    --distinct-method "${TFHE_DISTINCT_METHOD:-both}" fixtures "$@"
+    --distinct-method "${TFHE_DISTINCT_METHOD:-byte_presence}" fixtures "$@"

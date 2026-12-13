@@ -35,7 +35,7 @@ void relay(int clients, int base_port) {
     using secure_shuffler::Bytes;
     secure_shuffler::integration::ClientSockets inputs(clients, base_port + clients);
     emp::NetIO output(nullptr, base_port + 2 * clients, true);
-    std::vector<std::vector<Bytes>> boxes(inputs.workers);
+    std::vector<std::vector<Bytes>> ciphertexts(inputs.workers);
     std::vector<Bytes> pending(clients);
     std::vector<uint64_t> wire_bytes(clients);
     const auto ingress_start = std::clock();
@@ -59,12 +59,12 @@ void relay(int clients, int base_port) {
             }
             if (tail.size() - offset < sizeof(length) + length) break;
             offset += sizeof(length);
-            boxes[worker].emplace_back(tail.data() + offset, tail.data() + offset + length);
+            ciphertexts[worker].emplace_back(tail.data() + offset, tail.data() + offset + length);
             offset += length;
         }
         tail.erase(tail.begin(), tail.begin() + offset);
     });
-    shuffler.collect(boxes);
+    shuffler.collect(ciphertexts);
     const double ingress_cpu_s = double(std::clock() - ingress_start) / CLOCKS_PER_SEC;
     const auto ingress_wire_bytes = std::accumulate(wire_bytes.begin(), wire_bytes.end(), uint64_t{0});
 
@@ -74,7 +74,7 @@ void relay(int clients, int base_port) {
     const auto permute_time = Clock::now() - before_permute;
 
     const auto payload_bytes = ingress_wire_bytes - sizeof(uint32_t) * (batch.size() + clients);
-    // A single outgoing stream carries only shuffled boxes and record lengths.
+    // A single outgoing stream carries only shuffled ciphertexts and record lengths.
     Bytes frames;
     frames.reserve(256 * 1024);
     for (const auto& record : batch) {

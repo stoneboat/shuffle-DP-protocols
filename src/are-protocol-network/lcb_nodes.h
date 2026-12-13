@@ -1,9 +1,84 @@
 #pragma once
 
-#include "lcb_increments.h"
+#include <emp-tool/emp-tool.h>
+#include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace lcb {
+
+inline int bitLength(int n) {
+    int bits = 0;
+    for (; n; n /= 2) ++bits;
+    return bits;
+}
+
+struct Layout {
+    int rounds, dimension, width, noise_width;
+    int coordinates, values, prefix_width;
+
+    Layout(int rounds, int dimension, int width, int node_noise_width)
+        : rounds(rounds), dimension(dimension), width(width),
+          noise_width(node_noise_width) {
+        if (rounds < 1 || dimension < 1 || width < 1 || width > 30 || noise_width < width || noise_width > 64)
+            throw std::invalid_argument("Invalid LCB dimensions");
+        const int64_t count = int64_t(dimension) * (int64_t(dimension) + 1);
+        if (noise_width < width + bitLength(rounds) - 1)
+            throw std::invalid_argument("LCB word is too narrow for the interval adder");
+        prefix_width = noise_width;
+        if (count * rounds > INT_MAX / (width + noise_width))
+            throw std::invalid_argument("LCB circuit exceeds Bristol input index range");
+        coordinates = static_cast<int>(count);
+        values = rounds * coordinates;
+    }
+
+    uint64_t sensitivity() const {
+        return uint64_t(bitLength(rounds)) * coordinates * ((uint64_t(1) << width) - 1);
+    }
+
+    static Layout forRelease(int rounds, int dimension, int width) {
+        const Layout shape(rounds, dimension, width, 64);
+        const auto scale = shape.sensitivity();
+        // ln(2) < 7/10 and ln(4/3) < 3/10 in the 2^-40 prefix wrap bound.
+        const int exponent = 7 * (41 + bitLength(shape.values)) + 3 * bitLength(rounds);
+        const auto tail = (2 * __uint128_t(scale) * exponent + 9) / 10;
+        auto limit = uint64_t(rounds) * ((uint64_t(1) << width) - 1) + tail;
+        int bits = 1;
+        for (; limit; limit >>= 1) ++bits;
+        return Layout(rounds, dimension, width, bits);
+    }
+
+    int dataBits() const { return values * width; }
+};
+
+inline std::optional<Layout> readLayout(const std::filesystem::path& path) {
+    if (!std::filesystem::exists(path)) return std::nullopt;
+    std::ifstream file(path);
+    int rounds, dimension, width, noise_width;
+    if (!(file >> rounds >> dimension >> width >> noise_width))
+        throw std::runtime_error("Invalid LCB layout in " + path.string());
+    return Layout(rounds, dimension, width, noise_width);
+}
+
+inline int64_t readSigned(std::string_view bits, size_t start, int width) {
+    int64_t value = -(bits[start + width - 1] - '0');
+    for (int b = width - 2; b >= 0; --b)
+        value = 2 * value + (bits[start + b] - '0');
+    return value;
+}
+
+inline void appendBits(std::string& bits, uint64_t value, int width) {
+    for (int b = 0; b < width; ++b)
+        bits.push_back('0' + ((static_cast<uint64_t>(value) >> b) & 1));
+}
 
 inline emp::BristolFormat* buildNodeCircuit(const Layout& layout) {
     const int inputs = layout.dataBits() + layout.values * layout.noise_width;
@@ -52,7 +127,6 @@ inline emp::BristolFormat* buildNodeCircuit(const Layout& layout) {
 
             std::vector<int> noise(layout.noise_width);
             std::iota(noise.begin(), noise.end(), layout.dataBits() + index * layout.noise_width);
-            if (!layout.modular) noise.resize(sum.size() + 2, noise.back());
             const auto noisy = add(sum, noise, false);
             const int zero = gate(data, data, XOR_GATE);
             for (int bit = 0; bit < layout.prefix_width; ++bit) {

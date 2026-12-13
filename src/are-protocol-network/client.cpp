@@ -1,8 +1,4 @@
 #include "net_serialize.h"
-#include "lcb_increments.h"
-#include "gc_protocol.h"
-#include "client_noise.h"
-#include "share_keys.h"
 #include "whole_label.h"
 #include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
@@ -18,7 +14,6 @@ struct ClientArgs {
     int base_port = 12345;
     int client_id = 0;
     std::filesystem::path setup;
-    std::filesystem::path session_key;
     std::filesystem::path input_file;
     std::string relay_host;
     std::string input_bits;
@@ -33,7 +28,6 @@ static ClientArgs parseArgs(int argc, char** argv) {
         else if ((arg == "--port" || arg == "-p") && i+1 < argc) a.base_port = atoi(argv[++i]);
         else if ((arg == "--id" || arg == "-i") && i+1 < argc) a.client_id = atoi(argv[++i]);
         else if (arg == "--setup" && i+1 < argc) a.setup = argv[++i];
-        else if (arg == "--session-key-file" && i+1 < argc) a.session_key = argv[++i];
         else if (arg == "--input-file" && i+1 < argc) a.input_file = argv[++i];
         else if (arg == "--relay-host" && i+1 < argc) a.relay_host = argv[++i];
         else if (arg == "--input" && i+1 < argc) a.input_bits = argv[++i];
@@ -95,7 +89,7 @@ inline void sendInputs(emp::NetIO& direct, ClientShareSender& relay, const Parti
         const auto one = zero ^ delta;
         const auto tag = transferTag(consumer, wire);
         value.enc = encodeSender<16>(ot, {bytes(zero), bytes(one)}, tag, value.encrypted);
-        // When the garbler owns this bit, combine both roles before sharing as in byte mode.
+        // When the garbler owns this bit, combine both roles before sharing.
         if (auto choice = choices.find(wire); choice != choices.end()) {
             const auto receiver = encodeReceiver(ot, choice->second);
             for (size_t j = 0; j < 2; ++j) addOTEncoding(value.enc[j], receiver[j]);
@@ -168,15 +162,7 @@ int main(int argc, char** argv) try {
     const auto pi = readPartition(args.setup, c);
     if (args.base_port < 1 || args.base_port > 65535 || pi.num_clients > (65535 - args.base_port) / 2)
         throw std::invalid_argument("Client and relay ports exceed the TCP port range");
-    const auto increments = lcb::readLayout(args.setup / "lcb-increments.txt");
-    const bool encodes_noise = increments && std::binary_search(pi.owned_inputs.begin(), pi.owned_inputs.end(),
-                                                                 increments->dataBits());
-    const size_t extra_bits = encodes_noise ? increments->inputBits() - 2 * increments->dataBits() : 0;
-    const bool sample_noise = std::filesystem::exists(args.setup / "noise.txt") ||
-                              std::filesystem::exists(args.setup / "gaussian.txt");
-    const auto cipher = share_keys::readMode(args.setup) == share_keys::Mode::common_key
-        ? secure_shuffler::Client(share_keys::readSessionKey(args.session_key), share_keys::readCipher(args.setup))
-        : secure_shuffler::Client(share_keys::readPublicKey(args.setup, args.session_key));
+    const secure_shuffler::ShareCipher cipher(secure_shuffler::SessionKey::read(std::cin));
     auto connection = std::make_unique<emp::NetIO>(args.host.c_str(), args.base_port + c, true);
     auto* io = connection.get();
     secure_shuffler::integration::ClientShareSender relay(cipher, args.relay_host.c_str(), args.base_port + pi.num_clients + c);
@@ -199,11 +185,9 @@ int main(int argc, char** argv) try {
     std::map<int, emp::block> W0_wire;
     {
         ClientTimer timer(metrics.input_prepare_us);
-        if (sample_noise) client_noise::supplyInput(args.setup, pi, args.input_bits);
-        if (args.input_bits.size() + extra_bits != pi.owned_inputs.size()
+        if (args.input_bits.size() != pi.owned_inputs.size()
             || args.input_bits.find_first_not_of("01") != std::string::npos)
             throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
-        if (encodes_noise) lcb::encodeNodeNoise(*increments, args.input_bits);
         emp::block seeds[2];
         emp::PRG().random_block(seeds, 2);
         delta = emp::set_bit(seeds[0], 0);

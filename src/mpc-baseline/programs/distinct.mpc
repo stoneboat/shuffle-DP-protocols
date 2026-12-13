@@ -4,7 +4,7 @@ from Compiler.types import regint, sint
 
 clients = int(program.args[1])
 noise_owner = int(program.args[2]) if len(program.args) > 2 and program.args[2] != "fixed" else -1
-method = program.args[3] if len(program.args) > 3 else "bitonic_sort"
+method = program.args[3] if len(program.args) > 3 else "byte_presence"
 if clients < 1 or not -1 <= noise_owner < clients or method not in ("bitonic_sort", "byte_presence"):
     raise ValueError("invalid distinct parameters")
 

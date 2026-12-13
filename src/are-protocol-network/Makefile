@@ -26,11 +26,10 @@ CXXFLAGS = -std=c++17 -O2 -fopenmp \
 # Use abspath to ensure the linker finds the absolute path for the rpath
 EMP_RPATH = -Wl,-rpath,$(abspath $(EMP_DIR)/lib)
 
-# REMOVED: -L$(SSL_DIR)/lib
 EMP_LIBS = -L$(EMP_DIR)/lib -lemp-tool $(EMP_RPATH) -lcrypto -lpthread
 LDFLAGS = $(MCL_DIR)/lib/libmcl.a $(EMP_LIBS)
 
-HEADERS = client_timer.h net_serialize.h masked_aggregation.h circuit_stats.h lcb_increments.h lcb_nodes.h distinct_presence.h \
+HEADERS = client_timer.h net_serialize.h masked_aggregation.h circuit_stats.h partition.h lcb_nodes.h $(ARE_DIR)/circuits/build_distinct_byte_presence.h \
           $(ARE_DIR)/gc_protocol.h \
           $(ARE_DIR)/metrics.h \
           $(ARE_DIR)/ot/rabin_ot_are.h \
@@ -47,7 +46,6 @@ HEADERS = client_timer.h net_serialize.h masked_aggregation.h circuit_stats.h lc
           $(ARE_DIR)/circuits/build_distinct_elements_histogram.h
 
 SHUFFLER_HEADERS = $(SHUFFLER_DIR)/integration/parallel_io.h $(SHUFFLER_DIR)/crypto.h $(SHUFFLER_DIR)/shuffler.h
-SHARE_KEYS = share_keys.h $(SHUFFLER_HEADERS)
 TARGETS = setup evaluator client relay
 BIN_TARGETS = $(addprefix $(BIN_DIR)/,$(TARGETS))
 
@@ -56,20 +54,17 @@ all: $(BIN_TARGETS)
 $(BIN_DIR):
 	mkdir -p $(BIN_DIR)
 
-$(BIN_DIR)/setup: setup.cpp $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) | $(BIN_DIR)
+$(BIN_DIR)/setup: setup.cpp $(HEADERS) $(SHUFFLER_HEADERS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/evaluator: evaluator.cpp whole_label.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
+$(BIN_DIR)/evaluator: evaluator.cpp whole_label.h $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/evaluator_receive_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
-$(BIN_DIR)/client: client.cpp whole_label.h $(ARE_DIR)/noise.h client_noise.h $(HEADERS) $(SHARE_KEYS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
+$(BIN_DIR)/client: client.cpp whole_label.h $(HEADERS) $(SHUFFLER_HEADERS) $(SHUFFLER_DIR)/integration/client_send_shares.h | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)
 
 $(BIN_DIR)/relay: $(SHUFFLER_DIR)/integration/relay.cpp $(SHUFFLER_HEADERS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(EMP_LIBS) $(SODIUM_LIBS)
-
-$(BIN_DIR)/gen_tables: gen_tables.cpp $(HEADERS) | $(BIN_DIR)
-	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 $(BIN_DIR)/test_input_shares: $(ARE_DIR)/test/test_input_shares.cpp whole_label.h $(HEADERS) | $(BIN_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SODIUM_CFLAGS) $< -o $@ $(LDFLAGS) $(SODIUM_LIBS)

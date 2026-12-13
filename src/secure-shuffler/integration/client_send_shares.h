@@ -11,7 +11,7 @@ namespace secure_shuffler::integration {
 
 class ClientShareSender {
 public:
-    ClientShareSender(const Client& cipher, const char* host, int relay_port)
+    ClientShareSender(const ShareCipher& cipher, const char* host, int relay_port)
         : client_(cipher), relay_(host, relay_port, true) {
         pending_.reserve(masked_aggregation::batch_records);
     }
@@ -64,16 +64,16 @@ private:
         constexpr auto width = sizeof(masked_aggregation::Share);
         const auto count = pending_.size();
         const auto stride = static_cast<uint32_t>(width + client_.overhead());
-        Bytes boxes;
+        Bytes ciphertexts;
         {
             ClientTimer timer(encryption_us_);
-            boxes = client_.encryptRecords(reinterpret_cast<const unsigned char*>(pending_.data()), width, count);
+            ciphertexts = client_.encryptRecords(reinterpret_cast<const unsigned char*>(pending_.data()), width, count);
         }
         frames_.resize(count * (sizeof(stride) + stride));
         auto* frame = frames_.data();
         for (size_t i = 0; i < count; ++i) {
             std::memcpy(frame, &stride, sizeof(stride));
-            std::memcpy(frame + sizeof(stride), boxes.data() + i * stride, stride);
+            std::memcpy(frame + sizeof(stride), ciphertexts.data() + i * stride, stride);
             frame += sizeof(stride) + stride;
         }
         {
@@ -81,13 +81,13 @@ private:
             relay_.send_data(frames_.data(), frames_.size());
         }
         records_ += count;
-        payload_bytes_ += boxes.size();
+        payload_bytes_ += ciphertexts.size();
         pending_.clear();
     }
 
     std::vector<masked_aggregation::Share> pending_;
     Bytes frames_;
-    const Client& client_;
+    const ShareCipher& client_;
     emp::NetIO relay_;
     double encryption_us_ = 0;
     double write_us_ = 0;
