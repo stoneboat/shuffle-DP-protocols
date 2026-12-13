@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import csv
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ sys.path[:0] = [str(PACKAGE / "client"), str(PACKAGE / "programs"), str(PACKAGE.
 from fixtures.comparison import FORMAT, PREVIOUS_LCB_FORMAT, Fixture, WORKLOADS, fixture_path
 from fixtures.noise import lcb_scale, lcb_word_bits
 from ingress import stage_inputs, stage_ready_inputs
+from network import Network, RTT_MS, calibrate
 from reference import fixture
 
 NUMBER = r"[+\-]?(?:\d*\.)?\d+(?:[Ee][+\-]?\d+)?"
@@ -109,7 +111,7 @@ def prepare_servers(run, workspace, certs):
     return hosts
 
 
-def execute_servers(binary, name, run, hosts, batch_size):
+def execute_servers(binary, name, run, hosts, batch_size, timeout=180):
     hosts_per_party = (hosts, hosts) if isinstance(hosts, Path) else hosts
     processes = []
     start = time.perf_counter()
@@ -124,12 +126,12 @@ def execute_servers(binary, name, run, hosts, batch_size):
                 processes.append(subprocess.Popen(measure + cmd, cwd=run / f"vm{party}",
                                                   stdout=log, stderr=subprocess.STDOUT,
                                                   start_new_session=True))
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + timeout
             while any(proc.poll() is None for proc in processes):
                 if any(proc.returncode not in (None, 0) for proc in processes):
                     break
                 if time.monotonic() >= deadline:
-                    raise TimeoutError("Semi2k exceeded the 180 s per-run limit")
+                    raise TimeoutError(f"Semi2k exceeded the {timeout} s per-run limit")
                 time.sleep(.001)
         finally:
             for proc in processes:
@@ -156,7 +158,8 @@ def execute_servers(binary, name, run, hosts, batch_size):
 
 
 def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, batch,
-              ready_clients=False, *, bit_width=8, noise_bits=8, noise_owner=0, shared_path=None, distinct_method="bitonic_sort"):
+              ready_clients=False, *, bit_width=8, noise_bits=8, noise_owner=0, shared_path=None,
+              distinct_method="bitonic_sort", network=Network()):
     noise_source = ""
     lcb_bits = None
     local_lcb = workload == "lcb" and shared_path is None and case == "benchmark"
@@ -186,9 +189,10 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
     name = compile_program(framework, workspace, workload, n, d, bit_width=bit_width,
                            noise_bits=noise_bits, noise_owner=noise_owner, distinct_method=distinct_method,
                            lcb_bits=lcb_bits)
-    with tempfile.TemporaryDirectory(dir=workspace, prefix="trial-") as folder:
+    with tempfile.TemporaryDirectory(dir=workspace, prefix="trial-") as folder, ExitStack() as links:
         run = Path(folder)
         hosts = prepare_servers(run, workspace, certs)
+        meter = links.enter_context(network.connect(run, hosts))
         start = time.perf_counter()
         release_time = None
         if ready_clients:
@@ -196,7 +200,11 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
         else:
             clients = stage_inputs(rows, run / "ingress", lcb_data_bits=bit_width if local_lcb else None)
         ingress_finished = time.perf_counter()
-        actual, servers, server_s, finished = execute_servers(binary, name, run, hosts, batch)
+        actual, servers, server_s, finished = execute_servers(
+            binary, name, run, meter.hostfiles if meter else hosts, batch,
+            timeout=1800 if network.name == "wan" else 180)
+    if meter and min(meter.sent_bytes) <= 0:
+        raise RuntimeError("missing inter-server traffic in one or both directions")
     if local_lcb and (not isinstance(actual, list) or len(actual) != n * (d + d * d)):
         raise RuntimeError("incorrect private LCB release length")
     if expected is not None and actual != expected:
@@ -212,6 +220,7 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
                     noise_owner=noise_owner if noise_owner is not None else "",
                     requested_noise_bits=noise_bits if workload == "gausssum" else "")
     identity["fixture_id"] = shared_path.stem if shared_path else ""
+    identity.update(network.columns())
     client_bytes = [c["app_bytes_sent"] for c in clients]
     summary = dict(**identity, expected=json.dumps(expected), output=json.dumps(actual), batch_size=batch,
                    holder_peak_rss_kib=max(c['client_peak_rss_kib'] for c in clients),
@@ -223,7 +232,8 @@ def run_trial(framework, binary, workspace, certs, workload, n, d, case, rep, ba
     if release_time is not None:
         summary["ready_ingress_s"] = ingress_finished - release_time
         summary["release_to_exit_s"] = finished - release_time
-    for metric in ("prep_s", "online_s", "reveal_s", "inputs_compute_s", "vm_setup_s", "prep_rounds",
+    summary["peer_tcp_bytes"] = sum(meter.sent_bytes) if meter else None
+    for metric in ("vm_s", "prep_s", "online_s", "reveal_s", "inputs_compute_s", "vm_setup_s", "prep_rounds",
                    "online_rounds", "peak_rss_kib", "reported_global_mb"):
         summary[metric] = max(s[metric] for s in servers)
     for metric in ("prep_sent_mb", "online_sent_mb"):
@@ -260,6 +270,8 @@ def main():
     parser.add_argument("--ready-clients", action="store_true",
                         help="synchronize independent, already-started holders at submission")
     parser.add_argument("--batch-size", type=int, default=1000)
+    parser.add_argument("--networks", nargs="+", choices=RTT_MS, default=["local"],
+                        help="inter-server link(s): local (direct), control (proxy), lan or wan")
     args = parser.parse_args()
     if args.repetitions < 1 or args.batch_size < 1 or min(args.clients) < 1 or min(args.candidates) < 2:
         parser.error("repetitions, batch size and clients must be positive, with at least two candidates")
@@ -311,18 +323,27 @@ def main():
     with tempfile.TemporaryDirectory(prefix="semi2k-") as tmp, ExitStack() as files:
         workspace = Path(tmp)
         certs = provision(workspace)
+        networks = [calibrate(workspace, name) for name in dict.fromkeys(args.networks)]
+        for link in networks:
+            if link.echo_ms is not None:
+                target = RTT_MS[link.name]
+                print(f"{link.name} target RTT {target} ms, measured echo {link.echo_ms:.4f} ms", flush=True)
+                if target and abs(link.echo_ms - target) > 0.1 * target:
+                    print(f"Warning: {link.name} RTT differs from target by over 10%", file=sys.stderr)
         streams = [files.enter_context(path.open("x", newline="")) for path in paths]
         for work, n, d, case, rep in grid:
             methods = dict.fromkeys(args.distinct_methods) if work == "distinct" else [None]
-            for method in methods:
+            offset = (rep - 1) % len(networks)
+            for method, network in product(methods, networks[offset:] + networks[:offset]):
                 summary, clients, servers = run_trial(mp, binary, workspace, certs, work, n,
                                                       d, case, rep, args.batch_size, args.ready_clients,
                                                       bit_width=args.bit_width, noise_bits=args.noise_bits,
                                                       noise_owner=args.noise_owner,
-                                                      shared_path=shared_paths.get((work, n, d, rep)), distinct_method=method)
+                                                      shared_path=shared_paths.get((work, n, d, rep)),
+                                                      distinct_method=method, network=network)
                 for stream, rows in zip(streams, ([summary], clients, servers)):
                     write_rows(stream, rows)
-                print(f"{work} {method or ''} N={n} D={d or '-'} {case} #{rep}: {summary['output']} "
+                print(f"{network.name} {work} {method or ''} N={n} D={d or '-'} {case} #{rep}: {summary['output']} "
                       f"({summary['e2e_s']:.3f} s)", flush=True)
 
 

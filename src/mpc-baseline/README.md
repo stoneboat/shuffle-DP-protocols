@@ -34,6 +34,32 @@ Omitting the fixture directory for `--array=2-3` selects the Gaussian preflight 
 
 Each array task writes `runs.csv`, `clients.csv`, and `servers.csv` under `benchmark/phoenix/<array-job-id>/<workload>/`. Set `MPC_OUTPUT_DIR` to change the base directory. `--ready-clients` releases pre-launched holders together. `ready_ingress_s` starts at that release and ends when the private shares have been staged. `release_to_exit_s` continues through both VM exits. The two servers start after staging, so this interval includes VM startup and live preprocessing.
 
+### LAN and WAN latency between Semi2k servers
+
+Pass `--networks lan wan` to `scripts/benchmark.py` or set `MPC_NETWORKS="lan wan"` for Slurm. Each requested profile runs the same circuit and fixture with fresh shares and live preprocessing. The order rotates across repetitions. Use shared fixtures to keep the inputs and noise identical.
+
+| Profile | Target round trip | Inter-server path |
+|---|---:|---|
+| `local` (default) | Unspecified | Direct loopback, as in the original benchmark |
+| `control` | No added delay | Loopback through the proxy |
+| `lan` | 0.1 ms | Delayed proxy |
+| `wan` | 100 ms | Delayed proxy |
+
+[MD-ML, §6.1](https://www.usenix.org/system/files/usenixsecurity24-yuan.pdf#page=11) and [SMASH, §7.1](https://www.usenix.org/system/files/conference/usenixsecurity26/sec26_prepub_lv.pdf#page=11) use this pair of round-trip times. Their bandwidth settings differ. This experiment isolates latency. It leaves bandwidth uncapped, keeps client uploads local, and delays the two directions of the servers' TCP streams equally, including TLS and live preprocessing. TCP connection establishment remains local. The proxy does not require administrator privileges.
+
+From `src/mpc-baseline` on Phoenix, the following runs both profiles in the same four array tasks. It assumes the shared fixtures and pinned binary are already installed.
+
+```bash
+export MPC_NETWORKS="lan wan"
+export MPC_CLIENT_COUNTS="8 16 32 64 128 256 512 1024"
+export MPC_REPETITIONS=1
+sbatch -A gts-vzikas3 -q inferno -p cpu-small -t 01:00:00 --array=0-3 exp.slurm "$PWD/.local/mp-spdz-0.4.4" "$PWD/../../benchmark-inputs/shepherd-v1"
+```
+
+Before timing the grid, the runner estimates loopback overhead and checks the median of 11 one-byte echo round trips after warm-up. All three CSVs identify the `network`, `target_rtt_ms`, `proxy_delay_one_way_ms` and measured `echo_rtt_ms`. The echo is an unloaded calibration per profile. Inspect it before reporting results, especially if overhead alone exceeds the LAN target. A warning flags errors above 10%. The WAN trial timeout is 30 minutes per VM pair. The Slurm time limit covers the entire array task.
+
+Group results by network as well as circuit, size and repetition. In `runs.csv`, `vm_s` is the slower VM's internal time including live preprocessing, `online_s` isolates the online phase, and `server_wall_s` includes server startup and exit. Use `release_to_exit_s` for elapsed time from synchronized client release. The proxy counts both directions of the TLS streams in `peer_tcp_bytes`. Direct runs leave this field blank. These profiles measure MPC sensitivity to server latency. A cross-protocol WAN comparison would also need equivalent network conditions on the ARE and TFHE links.
+
 #### MPC changes by source line
 
 | Source lines | Change in the comparison path |

@@ -43,6 +43,7 @@ else
 fi
 read -r -a clients <<< "${MPC_CLIENT_COUNTS:-$defaults}"
 read -r -a candidates <<< "${MPC_SELECTION_CANDIDATES:-8}"
+read -r -a networks <<< "${MPC_NETWORKS:-local}"
 output="${MPC_OUTPUT_DIR:-benchmark/phoenix}/$SLURM_ARRAY_JOB_ID/$workload"
 printf 'Workload=%s clients=%s repetitions=%s output=%s\n' \
     "$workload" "${clients[*]}" "${MPC_REPETITIONS:-3}" "$output"
@@ -50,4 +51,4 @@ printf 'Workload=%s clients=%s repetitions=%s output=%s\n' \
 srun --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=threads python3 scripts/benchmark.py \
     --mp-spdz "$mp_spdz" --output "$output" --workloads "$workload" \
     --clients "${clients[@]}" --candidates "${candidates[@]}" --repetitions "${MPC_REPETITIONS:-3}" \
-    --ready-clients "${workload_options[@]}"
+    --networks "${networks[@]}" --ready-clients "${workload_options[@]}"
