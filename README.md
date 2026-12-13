@@ -41,11 +41,15 @@ Preview asks Slurm for estimates without submitting. The three submission comman
 
 ## Collect and plot
 
-After completion, enter the smallest actual job ID from this sweep. The collector reads the newest attempt per case into a fresh directory. A full sweep has 64 ARE online rows, 64 MPC runs and 32 TFHE runs. Check the counts before using the results.
+The latest [merged results](outputs/merged) are included. Install `requirements.txt` and run [visualize_network.ipynb](src/are-protocol-network/visualize_network.ipynb). Figure 4 can be generated independently with `python3 src/are-protocol-network/figure4.py`.
+
+For a new sweep, enter the smallest actual job ID. The collector reads the newest attempt per case into a fresh directory. A full sweep has 64 ARE online rows, 64 MPC runs and 32 TFHE runs.
 
 ```bash
 read -r -p "First submitted job ID? " first
-python3 scripts/collect_results.py --first-job "$first" && tar -czf phoenix-results.tar.gz outputs/merged
+out=$(mktemp -d) &&
+  python3 scripts/collect_results.py --first-job "$first" --out "$out/outputs/merged" &&
+  tar -czf phoenix-results.tar.gz -C "$out" outputs/merged
 ```
 
-Extract the archive at the repository root. Install `requirements.txt` and run [visualize_network.ipynb](src/are-protocol-network/visualize_network.ipynb). Figure 4 can be generated independently with `python3 src/are-protocol-network/figure4.py`.
+Check the counts before extracting the archive at the repository root to replace the previous results.

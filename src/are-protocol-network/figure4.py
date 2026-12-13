@@ -5,20 +5,20 @@ from pathlib import Path
 import subprocess
 
 import matplotlib.pyplot as plt
-from matplotlib.ticker import MaxNLocator
+from matplotlib.ticker import MaxNLocator, NullLocator, StrMethodFormatter
 
 ROOT = Path(__file__).resolve().parent
 SIZES = (8, 16, 32, 64, 128)
 CIRCUITS = {
     "gausssum": ("Gaussian sum", 2),
-    "select": ("Selection", 8),
-    "distinct": ("Distinct (byte presence)", 2),
+    "select": ("DP selection", 8),
+    "distinct": ("Distinct elements", 2),
     "lcb": ("Linear contextual bandits", 2),
 }
 STRATEGIES = {
-    "topo_bal": ("Topological", "#2166ac", "o", "-"),
-    "nonxor_bal": ("Non-XOR", "#228449", "s", "--"),
-    "min_max_in": ("Min-max boundary", "#c34421", "D", "-."),
+    "topo_bal": ("Topological balanced", "#2196F3"),
+    "nonxor_bal": ("Non-XOR balanced", "#4CAF50"),
+    "min_max_in": ("Min-max boundary", "#FF6F00"),
 }
 
 
@@ -35,25 +35,30 @@ def counts(setup):
 
 
 def plot(rows):
-    fig, axes = plt.subplots(2, 2, figsize=(8, 5.5), sharex=True)
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7))
     for ax, (circuit, (label, _)) in zip(axes.flat, CIRCUITS.items()):
-        data = [row for row in rows if row["circuit"] == circuit]
-        for key, (name, color, marker, line) in STRATEGIES.items():
-            ax.plot(SIZES, [row[key] for row in data], color=color, label=name,
-                    marker=marker, linestyle=line, linewidth=1.8, markersize=5,
-                    markerfacecolor="white" if key != "min_max_in" else color)
-        ax.set_title(label, fontsize=12)
+        data = {row["clients"]: row for row in rows if row["circuit"] == circuit}
+        for key, (name, color) in STRATEGIES.items():
+            ax.plot(SIZES, [data[n][key] for n in SIZES], "o-", color=color,
+                    label=name, linewidth=2.2, markersize=7)
         ax.set_xscale("log", base=2)
         ax.set_xticks(SIZES, labels=SIZES)
-        ax.tick_params(labelbottom=True)
+        if circuit == "lcb":
+            ax.set_yscale("log")
+            ax.yaxis.set_minor_locator(NullLocator())
+            ax.yaxis.set_major_formatter(StrMethodFormatter("{x:.0f}"))
+        if circuit == "select":
+            low, high = ax.get_ylim()
+            ax.set_ylim(top=high + 0.45 * (high - low))
         ax.yaxis.set_major_locator(MaxNLocator(5, integer=True))
-        ax.margins(y=0.12)
-        ax.grid(axis="y", alpha=0.25)
-        ax.spines[["top", "right"]].set_visible(False)
-    fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="upper center", ncol=3, frameon=False)
-    fig.supxlabel("Number of clients", fontsize=12)
-    fig.supylabel("Maximum incoming boundary wires per client", fontsize=12)
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+        ax.set_ylabel("Boundary wires (worst client)", fontsize=14)
+        ax.set_xlabel("Number of clients (N)", fontsize=14)
+        ax.text(0.5, -0.32, label, transform=ax.transAxes, ha="center", va="top",
+                fontsize=14, fontweight="bold")
+        ax.tick_params(labelsize=12)
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=12, loc="best", framealpha=0.9)
+    fig.subplots_adjust(left=0.08, right=0.98, top=0.93, bottom=0.15, hspace=0.58, wspace=0.26)
     return fig
 
 
@@ -69,8 +74,8 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     fig = plot(rows)
-    fig.savefig(args.out / "figure4.pdf", bbox_inches="tight")
-    fig.savefig(args.out / "circuit-split-strategies.png", dpi=220, bbox_inches="tight")
+    fig.savefig(args.out / "figure4.pdf")
+    fig.savefig(args.out / "circuit-split-strategies.png", dpi=220)
 
 
 if __name__ == "__main__":
