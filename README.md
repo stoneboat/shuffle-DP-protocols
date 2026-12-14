@@ -48,16 +48,17 @@ We evaluate the client-side and end-to-end computation and communication costs o
 
 [Generate the input files once](src/are-protocol-network/README.md#common-input-files) so both ARE variants, MPC, and FHE use the same client data and noise. Each file also includes the expected answer.
 
-Start with the [eight-client ARE example](src/are-protocol-network/README.md#run-locally) on one machine. The [MPC](src/mpc-baseline/README.md) and [FHE](src/fhe-baseline/README.md) examples use the same input file.
+### Running locally
 
-### Run on Phoenix
+You can run all four workloads on one Linux machine. Start with the eight-client examples for [ARE](src/are-protocol-network/README.md#run-locally), [MPC](src/mpc-baseline/README.md), and [FHE](src/fhe-baseline/README.md). They use the same Distinct Elements input file.
 
-The [Phoenix script](scripts/phoenix.sh) builds all three implementations and generates common inputs for 8 to 1,024 clients. Preview the ARE jobs before submitting them. See the [cluster instructions](src/are-protocol-network/README.md#run-on-phoenix) for prerequisites, Slurm settings, and result collection.
+To [run several experiments in sequence](src/are-protocol-network/README.md#run-all-four-workloads-locally), choose a client count that fits your machine. Each ARE run starts all clients, the shuffler, and the analyzer at the same time.
 
-```bash
-bash scripts/phoenix.sh build
-bash scripts/phoenix.sh preview
-```
+### Running on a shared HPC cluster
+
+We ran our experiments on Phoenix, Georgia Tech’s shared HPC cluster. The provided scripts use Slurm for job scheduling and assume a shared filesystem across compute nodes.
+
+To run the experiments on another Slurm cluster, update the account, partitions, QoS, and module versions for your site. See the [cluster setup and execution instructions](src/are-protocol-network/README.md#experimental-setup-on-phoenix) for details.
 
 ## Visualize recorded results
 
