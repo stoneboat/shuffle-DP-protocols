@@ -98,7 +98,7 @@ inline std::vector<int> gateWeights(const emp::BristolFormat& circuit) {
     return prefix;
 }
 
-// Figure 4 reference split by AND gate count.
+// Reference split by AND gate count for the partition study.
 inline GlobalPartition computePartitionNonXOR(emp::BristolFormat* circ, int num_clients) {
     GlobalPartition gp;
     int total_inputs = circ->n1 + circ->n2;

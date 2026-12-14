@@ -1,4 +1,4 @@
-"""Build Figure 4 from public circuit partitions. No network or input data required."""
+"""Plot the supplemental circuit partition study from public setup counts."""
 import argparse
 import csv
 from pathlib import Path
@@ -69,12 +69,11 @@ def main():
     args = parser.parse_args()
     rows = list(counts(args.setup))
     args.out.mkdir(parents=True, exist_ok=True)
-    with (args.out / "figure4.csv").open("w", newline="") as stream:
+    with (args.out / "circuit-split-strategies.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=rows[0], lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
     fig = plot(rows)
-    fig.savefig(args.out / "figure4.pdf")
     fig.savefig(args.out / "circuit-split-strategies.png", dpi=220)
 
 

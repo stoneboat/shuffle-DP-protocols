@@ -21,10 +21,14 @@ Under `benchmark/phoenix-multinode`, each run saves `setup.csv`, checked `online
 
 ## Circuit measurements
 
+Once `bin/setup` is built, run `python3 -B scripts/check_circuits.py --sizes 8 32` from the repository root to check the public partitions, wire routing and cleartext outputs on deterministic synthetic inputs. Omit `--sizes` for all 64 configurations. The `above_120pct` column reports whether the busiest partition exceeds 120% of the mean AND count. This diagnostic is separate from the correctness checks.
+
+From this directory, regenerate the supplemental comparison or inspect a single circuit.
+
 ```bash
-python3 figure4.py
+python3 plot_partitions.py
 bin/setup --partition-stats --circuit distinct --clients 128
 bin/setup --circuit-stats --circuit lcb --clients 128 --D 2 --K 8
 ```
 
-Figure 4 counts each incoming wire once per consuming partition after primary inputs are routed separately. Fanout statistics distinguish input pins from consuming gates. Both commands run locally without keys or sockets.
+The supplemental partition study counts each incoming wire once per consuming partition after primary inputs are routed separately. The script regenerates `benchmark/circuit-split-strategies.csv` and its PNG from `bin/setup`. Fanout statistics distinguish input pins from consuming gates. These commands run locally without keys or sockets.

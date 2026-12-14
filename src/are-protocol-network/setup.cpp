@@ -82,7 +82,7 @@ static emp::BristolFormat* buildCircuit(const SetupArgs& a) {
     throw std::invalid_argument("Unknown circuit: " + a.circuit);
 }
 
-// Figure 4 counts inter-partition wires after primary inputs have been routed
+// Count inter-partition wires after primary inputs have been routed
 // separately. The public input owner IDs do not affect these counts.
 static void partitionStats(emp::BristolFormat* circuit, int n) {
     const std::vector<int> owners(circuit->n1 + circuit->n2, 0);

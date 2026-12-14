@@ -5,6 +5,12 @@
 .idea
 logs/
 /benchmark-inputs/
+/output/
+/outputs/*.tex
+/outputs/*.bib
+/outputs/*.pdf
+/Shuffle_DP_protocol_from_ARE*.pdf
+/*_REVIEW.md
 
 # Notebook and Python environments
 .ipynb_checkpoints/
@@ -23,14 +29,14 @@ build/
 /src/are-protocol-network/AGENTS.md
 /issue_list.md
 /src/are-protocol/Screenshot.png
-/Shuffle_DP_protocol_from_ARE (2).pdf
 
 # Local benchmark runs and Slurm output
 /src/*/benchmark/phoenix*/
 /src/are-protocol-network/benchmark/phoenix-multinode.tsv
 /src/are-protocol-network/benchmark/csv*/
 /src/are-protocol-network/benchmark/merged_csv*.csv
+/src/are-protocol-network/benchmark/are-end-to-end-speedup.pdf
+/src/are-protocol-network/benchmark/are-end-to-end-vertical.pdf
 /src/*/*.out
 /src/*/*.err
-/outputs/merged/
 /phoenix-results.tar.gz
