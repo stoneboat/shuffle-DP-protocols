@@ -1,79 +1,68 @@
-# Balanced ARE for shuffle differential privacy
+# Balanced Additive Randomized Encodings for Shuffle Differential Privacy
 
-Clients garble circuit partitions and send masked encodings to an evaluator. A separate shuffler mixes encrypted mask shares. The evaluator combines both uploads and releases the noisy answer. The benchmark assumes honest clients and a shuffler that does not collude with the evaluator.
+We design and implement client-efficient, one-round, non-robust shuffle DP protocols whose privacy-accuracy trade-offs match the central model. In this model, all clients follow the protocol honestly and only the analyzer is adversarial.
 
-[Network ARE](src/are-protocol-network) · [Shuffler](src/secure-shuffler) · [Semi2k](src/mpc-baseline) · [TFHE](src/fhe-baseline)
+In the unbalanced ARE scheme of Halevi et al., a single client garbles the entire circuit. Balanced ARE distributes the garbling work across all *n* clients. The key technical ingredient is a new permute-XOR (PX) ARE primitive that lets independently garbled subcircuits be spliced together at runtime.
 
-## Check the paper results
+## Repository layout
 
-Run from the repository root with Python 3.9 or later. These checks use the standard library and do not need a cluster.
+| Directory | Contents |
+| --- | --- |
+| [src/are-protocol](src/are-protocol/) | Shared circuit builders, oblivious transfer, tests, and the standalone implementation |
+| [src/are-protocol-network](src/are-protocol-network/) | Circuit partitioning, clients, analyzer, and plotting notebook |
+| [src/secure-shuffler](src/secure-shuffler/) | Encryption and shuffling of shares |
+| [src/mpc-baseline](src/mpc-baseline/) | Outsourced MPC using the Semi2k protocol in MP-SPDZ |
+| [src/fhe-baseline](src/fhe-baseline/) | Fully homomorphic encryption (FHE) using TFHE-rs |
+| [scripts](scripts/) | Input generation, cluster jobs, and result collection |
+
+## Build on Linux x86-64
+
+Install the [C++ dependencies](src/are-protocol-network/README.md#dependencies), then build the network programs from the repository root.
 
 ```bash
-python3 -B -m unittest discover -s tests
-python3 -B scripts/verify_paper.py
+make -C src/are-protocol-network -j4 ARCH=x86-64-v3
 ```
 
-The [nine merged CSVs](outputs/merged) form one Phoenix sweep. The checker verifies 160 releases across 32 input cases, checks the client and server records, and recomputes all 88 values in Tables 1–3 and Figure 7. Table 1 compares each mode's maximum client cost. Table 2 uses online elapsed time. Table 3 sums the selected server phases for each system.
+The network build uses the headers in `src/are-protocol`. You can skip building the standalone programs.
 
-To regenerate the plots, install the notebook dependencies with `python3 -m pip install -r requirements.txt` and run [visualize_network.ipynb](src/are-protocol-network/visualize_network.ipynb) from top to bottom in Jupyter.
+## Local tests
 
-| Paper figure | Output |
-|---|---|
-| 3 · Gaussian sum | [Client scaling](src/are-protocol-network/benchmark/scaling-gaussian-sum-min_max_in.pdf) |
-| 4 · Selection | [Client scaling](src/are-protocol-network/benchmark/scaling-selection-min_max_in.pdf) |
-| 5 · Distinct elements | [Client scaling](src/are-protocol-network/benchmark/scaling-distinct-elements-min_max_in.pdf) |
-| 6 · Linear contextual bandits | [Client scaling](src/are-protocol-network/benchmark/scaling-linear-contextual-bandits-min_max_in.pdf) |
-| 7 · Shuffler and analyzer | [Time breakdown](src/are-protocol-network/benchmark/are-end-to-end.pdf) |
-
-The notebook also shows an [average client breakdown](src/are-protocol-network/benchmark/avg-breakdown.pdf) and a [partition comparison](src/are-protocol-network/benchmark/circuit-split-strategies.png). The separate [partition counts](src/are-protocol-network/benchmark/circuit-split-strategies.csv) come from public circuit structure. See the [network README](src/are-protocol-network/README.md#circuit-measurements) to regenerate them.
-
-Both ARE modes use the same sparse input routing, whole-label OT and mask sharing. In `unbal`, client 0 garbles every gate. In `min_max_in`, a greedy heuristic partitions the circuit. It uses a search window around cumulative AND targets and provisional input locations. The final boundary statistic counts distinct gate-output wires per consuming partition after routing primary inputs separately. The search window does not guarantee a hard per-client load bound.
-
-## First build on Linux x86-64
-
-Use GCC 12 with OpenMP, CMake, Make, Git, curl, OpenSSL with development headers, pkg-config, Python 3.9+, Rust 1.91.1 and Cargo. The MPC benchmark also needs `xz`, `taskset` and GNU time at `/usr/bin/time`. Build mcl and EMP with the commands below if they are missing from `src/utils`.
+The Python tests cover noise generation, network delays, and cluster job setup. They run locally with Python 3.9 or later, even before you build ARE.
 
 ```bash
-mkdir -p src/utils
-git clone --depth 1 --branch v3.08 https://github.com/herumi/mcl.git src/utils/mcl
-git clone --depth 1 --branch 0.3.0 https://github.com/emp-toolkit/emp-tool.git src/utils/emp-tool
-
-MCL_DIR="$PWD/src/utils/mcl/install"
-EMP_DIR="$PWD/src/utils/emp-tool/install"
-cmake -S src/utils/mcl -B src/utils/mcl/build -DCMAKE_INSTALL_PREFIX="$MCL_DIR"
-cmake --build src/utils/mcl/build -j2
-cmake --install src/utils/mcl/build
-cmake -S src/utils/emp-tool -B src/utils/emp-tool/build \
-  -DCMAKE_INSTALL_PREFIX="$EMP_DIR" -DCRYPTO_IN_CIRCUIT=OFF
-cmake --build src/utils/emp-tool/build --target emp-tool -j2
-cmake --install src/utils/emp-tool/build
+python3 -m unittest discover -s tests
 ```
 
-## Phoenix
-
-Run from the repository root with GCC, Python and Cargo available. The build installs pinned libsodium and Semi2k if missing, tests ARE, the shuffler and TFHE, and generates or reuses synthetic fixtures in `benchmark-inputs/shepherd-v1`. Use a shared checkout for every node. The archived results contain the releases. A new sweep samples fresh data and noise when fixtures are absent, so the release values and timings can change.
+After building ARE, run the C++ tests. The second command checks that the balanced and unbalanced circuits give the expected answers for 8 and 32 clients.
 
 ```bash
-module load gcc/12.3.0 anaconda3/2023.03
+make -C src/are-protocol-network ARCH=x86-64-v3 test
+python3 scripts/check_circuits.py --sizes 8 32
+```
+
+## Benchmarks
+
+We evaluate the client-side and end-to-end computation and communication costs of our shuffle DP compiler on representative differentially private computations, including Gaussian Sum, Selection, Distinct Elements, and Linear Contextual Bandits. As baselines, we also implement the unbalanced ARE protocol of Halevi et al. and outsourced MPC and FHE protocols.
+
+### Common input files
+
+[Generate the input files once](src/are-protocol-network/README.md#common-input-files) so both ARE variants, MPC, and FHE use the same client data and noise. Each file also includes the expected answer.
+
+Start with the [eight-client ARE example](src/are-protocol-network/README.md#run-locally) on one machine. The [MPC](src/mpc-baseline/README.md) and [FHE](src/fhe-baseline/README.md) examples use the same input file.
+
+### Run on Phoenix
+
+The [Phoenix script](scripts/phoenix.sh) builds all three implementations and generates common inputs for 8 to 1,024 clients. Preview the ARE jobs before submitting them. See the [cluster instructions](src/are-protocol-network/README.md#run-on-phoenix) for prerequisites, Slurm settings, and result collection.
+
+```bash
 bash scripts/phoenix.sh build
 bash scripts/phoenix.sh preview
-bash scripts/phoenix.sh are
-bash scripts/phoenix.sh mpc
-bash scripts/phoenix.sh fhe
 ```
 
-Preview asks Slurm for estimates without submitting. The three submission commands request 32 paired ARE jobs with shuffle measurements, 4 MPC array tasks and 8 TFHE jobs on account `gts-vzikas3`. Run each once. All three protocols use Gaussian sum, 8-way selection, distinct byte presence and LCB with dimension 2 at 8 through 1024 clients, powers of two. The sweep uses one shared draw per case.
+## Visualize recorded results
 
-## Collect a new sweep
-
-For a new sweep, enter the smallest actual job ID. The collector reads the newest attempt per case into a fresh directory. A full sweep has 64 ARE online rows, 64 MPC runs and 32 TFHE runs.
+The repository includes the [measurement CSVs](outputs/merged/) and [plots](src/are-protocol-network/benchmark/). To regenerate the plots and tables from the CSVs, install the Python packages and run [visualize_network.ipynb](src/are-protocol-network/visualize_network.ipynb) in Jupyter. You can skip the build and benchmarks.
 
 ```bash
-read -r -p "First submitted job ID? " first
-out=$(mktemp -d) &&
-  python3 scripts/collect_results.py --first-job "$first" --out "$out/outputs/merged" &&
-  python3 -B scripts/verify_paper.py --fresh "$out/outputs/merged" &&
-  tar -czf phoenix-results.tar.gz -C "$out" outputs/merged
+python3 -m pip install -r requirements.txt
 ```
-
-The `--fresh` check verifies internal consistency and prints new values without comparing them with the paper's timings. Extract the archive into a separate checkout to plot the new sweep while preserving the original results.

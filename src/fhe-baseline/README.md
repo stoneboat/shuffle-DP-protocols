@@ -1,10 +1,10 @@
 # TFHE CPU benchmark
 
-Each client encrypts one compact upload under a shared public key. An evaluator computes on encrypted values. A designated keyholder decrypts the output. These roles run in one Linux process using TFHE-rs 1.4.3. Clients encrypt in sequence.
+Each client encrypts its input under a shared public key. A single server evaluates the mechanism homomorphically, and a designated keyholder decrypts the result. These roles run in one Linux process using TFHE-rs 1.4.3. Clients encrypt in sequence.
 
 ## Run
 
-Use Rust 1.91.1 and the shared [comparison fixtures](../../README.md). From this directory run
+Use Rust 1.91.1 and Cargo. Generate the [common input files](../are-protocol-network/README.md#common-input-files) first, then run these commands from `src/fhe-baseline`.
 
 ```bash
 cargo build --release --locked -j4
