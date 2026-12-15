@@ -12,6 +12,7 @@ if ! [[ "$jobs" =~ ^([1-9]|1[0-2])$ ]]; then
     exit 2
 fi
 pinned=113c4e47dd94bca9ecab029d2f0abe649bea5c52
+scripts_dir=$(cd "$(dirname "$0")/../../../scripts" && pwd)
 destination=$(realpath -m -- "$1")
 if [[ -e "$destination" ]]; then
     echo "Choose a new build directory. This path already exists: $destination" >&2
@@ -24,20 +25,7 @@ git submodule update --init --recursive --depth 1 deps/libOTe2 deps/SimpleOT dep
 
 # PACE provides Boost, GMP and OpenSSL headers. Install sodium locally.
 prefix="$destination/local"
-deps_dir=$(mktemp -d)
-trap 'rm -rf -- "$deps_dir"' EXIT
-curl --fail --location --retry 2 \
-    https://download.libsodium.org/libsodium/releases/libsodium-1.0.20.tar.gz \
-    -o "$deps_dir/sodium.tar.gz"
-(
-    cd "$deps_dir"
-    echo 'ebb65ef6ca439333c2bb41a0c1990587288da07f6c7fd07cb3a18cc18d30ce19  sodium.tar.gz' | sha256sum --check --status
-    tar -xzf sodium.tar.gz
-    cd libsodium-1.0.20
-    ./configure --prefix="$prefix"
-    make -j"$jobs"
-    make install
-)
+SODIUM_BUILD_JOBS="$jobs" bash "$scripts_dir/install_libsodium.sh" "$prefix"
 export CMAKE_PREFIX_PATH="$prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
 export CPATH="$prefix/include${CPATH:+:$CPATH}"
 export LIBRARY_PATH="$prefix/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"

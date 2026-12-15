@@ -9,6 +9,8 @@
 //   ./benchmark results.csv 2     # run only experiment set 2
 
 #include "gc_protocol.h"
+#include "circuits/build_distinct_byte_presence.h"
+#include "noise.h"
 #include <fstream>
 #include <cmath>
 #include <random>
@@ -281,12 +283,11 @@ int main(int argc, char** argv) {
     }
 
     // ── Experiment 12: Gaussian Sum ─────────────────────────────────────────
-    // Discrete Gaussian mechanism in the shuffle model:
+    // Historical benchmark using rounded continuous Gaussian noise per client:
     //   - Each client holds x_i in [0, Delta], Delta = 2^k - 1
     //   - Each client adds noise z_i ~ N(0, sigma_local^2) to their input
     //   - The noisy value (x_i + z_i) is clamped to [0, 2^k - 1] and encoded
     //     as k-bit unsigned, then fed into a sequential sum circuit.
-    //   - Output sum has total noise ~ N(0, sigma_central^2)
     //   - sigma_central = Delta * sqrt(2 * ln(1.25/delta)) / epsilon
     //   - sigma_local   = sigma_central / sqrt(n)
     if (only_exp == 0 || only_exp == 12) {
@@ -355,10 +356,6 @@ int main(int argc, char** argv) {
                   << ", eps=" << epsilon << "), vary N ===" << std::endl;
 
         std::mt19937 rng(4242);
-        std::uniform_real_distribution<double> u01(1e-12, 1.0);
-        const int noise_mid = 1 << (NB - 1);
-        const int noise_max = (1 << NB) - 1;
-        auto gumbel = [&]() { return -2.0 * std::log(-std::log(u01(rng))) / epsilon; };
 
         for (int n : {2, 4, 8, 16, 32}) {
             auto* circ = buildSelectionCircuit(n, D, NB);
@@ -375,7 +372,7 @@ int main(int argc, char** argv) {
                 input_bits[i * D + pick] = 1;
             }
             for (int j = 0; j < D; j++) {
-                int g_u = std::clamp((int)std::round(gumbel() + noise_mid), 0, noise_max);
+                int g_u = noise::biasedGumbel(rng, NB, epsilon);
                 for (int b = 0; b < NB; b++)
                     input_bits[n * D + j * NB + b] = (g_u >> b) & 1;
             }
@@ -397,10 +394,6 @@ int main(int argc, char** argv) {
                   << ", eps=" << epsilon << "), vary d ===" << std::endl;
 
         std::mt19937 rng(4343);
-        std::uniform_real_distribution<double> u01(1e-12, 1.0);
-        const int noise_mid = 1 << (NB - 1);
-        const int noise_max = (1 << NB) - 1;
-        auto gumbel = [&]() { return -2.0 * std::log(-std::log(u01(rng))) / epsilon; };
 
         for (int d : {2, 4, 8, 16, 32}) {
             auto* circ = buildSelectionCircuit(N, d, NB);
@@ -417,7 +410,7 @@ int main(int argc, char** argv) {
                 input_bits[i * d + pick] = 1;
             }
             for (int j = 0; j < d; j++) {
-                int g_u = std::clamp((int)std::round(gumbel() + noise_mid), 0, noise_max);
+                int g_u = noise::biasedGumbel(rng, NB, epsilon);
                 for (int b = 0; b < NB; b++)
                     input_bits[N * d + j * NB + b] = (g_u >> b) & 1;
             }
@@ -558,29 +551,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ── Experiment 20: Distinct Elements, k=4, noise_bits=8, vary N ─────────
-    // Shuffle DP distinct-element counting: bitonic sort + adjacent-unique + popcount + Laplace noise.
+    // ── Experiment 20: Distinct Elements, k=8, noise_bits=8, vary N ─────────
+    // Shuffle DP distinct-element counting: byte presence + popcount + Laplace noise.
     // User values uniform in [0, 2^K). Noise ~ Lap(1/ε), clamped to signed NB-bit
     // two's complement and written LSB-first into wires [N*K, N*K+NB).
     if (only_exp == 0 || only_exp == 20) {
-        const int K = 4, NB = 8;
+        const int K = 8, NB = 8;
         const double epsilon = 1.0;
         std::cout << "\n=== Exp 20: Distinct Elements (k=" << K << ", noise_bits=" << NB
                   << ", eps=" << epsilon << "), vary N ===" << std::endl;
 
         std::mt19937 noise_rng(2026);
         const int max_val = (1 << K) - 1;
-        const int noise_max = (1 << (NB - 1)) - 1;
-        const int noise_min = -(1 << (NB - 1));
 
         for (int n : {2, 4, 8, 16, 32}) {
-            auto* circ = buildDistinctElementsCircuit(n, K, NB);
+            auto* circ = buildDistinctBytePresence(n, NB);
             std::string circ_name = "distinct-N" + std::to_string(n) + "k" + std::to_string(K) + "_nb" + std::to_string(NB);
             std::cout << "  [" << circ_name << ": " << circ->num_gate << " gates, " << (circ->n1 + circ->n2) << " inputs, " << circ->n3 << " output bits]" << std::endl;
 
             std::uniform_int_distribution<int> val_dist(0, max_val);
-            std::exponential_distribution<double> exp_dist(epsilon);
-            std::uniform_int_distribution<int> sign_dist(0, 1);
 
             std::vector<int> input_bits(n * K + NB);
             std::cout << "  user values: ";
@@ -591,8 +580,7 @@ int main(int argc, char** argv) {
                 if (c < 6 || c == n - 1) std::cout << (c > 0 ? "," : "") << x_i;
                 else if (c == 6) std::cout << ",...";
             }
-            double z_d = (sign_dist(noise_rng) ? 1.0 : -1.0) * exp_dist(noise_rng);
-            int z = std::clamp((int)std::round(z_d), noise_min, noise_max);
+            const int z = noise::roundedLaplace(noise_rng, NB, epsilon);
             uint32_t z_u = (uint32_t)(z & ((1u << NB) - 1));
             for (int b = 0; b < NB; b++)
                 input_bits[n * K + b] = (z_u >> b) & 1;
@@ -607,7 +595,7 @@ int main(int argc, char** argv) {
     }
 
     // ── Experiment 21: Distinct Elements HISTOGRAM, k=4, noise_bits=8, vary N ─
-    // Same task and noise as exp 20 but using the histogram circuit (no sort).
+    // Four-bit histogram comparison.
     // One extra input wire at [N*K + NB] is the constant-1 that in-circuit NOTs use.
     if (only_exp == 0 || only_exp == 21) {
         const int K = 4, NB = 8;
@@ -617,8 +605,6 @@ int main(int argc, char** argv) {
 
         std::mt19937 noise_rng(2026);
         const int max_val = (1 << K) - 1;
-        const int noise_max = (1 << (NB - 1)) - 1;
-        const int noise_min = -(1 << (NB - 1));
 
         for (int n : {2, 4, 8, 16, 32}) {
             auto* circ = buildDistinctElementsHistogramCircuit(n, K, NB);
@@ -627,8 +613,6 @@ int main(int argc, char** argv) {
                       << (circ->n1 + circ->n2) << " inputs, " << circ->n3 << " output bits]" << std::endl;
 
             std::uniform_int_distribution<int> val_dist(0, max_val);
-            std::exponential_distribution<double> exp_dist(epsilon);
-            std::uniform_int_distribution<int> sign_dist(0, 1);
 
             std::vector<int> input_bits(n * K + NB + 1);
             std::cout << "  user values: ";
@@ -639,8 +623,7 @@ int main(int argc, char** argv) {
                 if (c < 6 || c == n - 1) std::cout << (c > 0 ? "," : "") << x_i;
                 else if (c == 6) std::cout << ",...";
             }
-            double z_d = (sign_dist(noise_rng) ? 1.0 : -1.0) * exp_dist(noise_rng);
-            int z = std::clamp((int)std::round(z_d), noise_min, noise_max);
+            const int z = noise::roundedLaplace(noise_rng, NB, epsilon);
             uint32_t z_u = (uint32_t)(z & ((1u << NB) - 1));
             for (int b = 0; b < NB; b++)
                 input_bits[n * K + b] = (z_u >> b) & 1;

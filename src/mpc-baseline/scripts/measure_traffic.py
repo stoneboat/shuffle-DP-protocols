@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import tempfile
 
-from benchmark import (compile_program, execute_servers, fixture, prepare_servers,
-                       provision, stage_inputs)
-from peer_meter import PeerMeter
+from semi2k import compile_program, prepare_servers, provision, execute_servers
+from network import Network
+from ingress import stage_inputs
+from reference import fixture
 
 
 def measure(framework, binary, workspace, certs, workload, clients, candidates, batch):
@@ -16,9 +17,8 @@ def measure(framework, binary, workspace, certs, workload, clients, candidates, 
     with tempfile.TemporaryDirectory(dir=workspace) as directory:
         run = Path(directory)
         hosts = prepare_servers(run, workspace, certs)
-        ports = [int(line.rsplit(":", 1)[1]) for line in hosts.read_text().splitlines()]
         stage_inputs(rows, run / "ingress")
-        with PeerMeter(run, ports) as meter:
+        with Network("control").connect(run, hosts) as meter:
             actual, stats, _, _ = execute_servers(binary, name, run, meter.hostfiles, batch)
     if actual != expected:
         raise RuntimeError(f"{name}: expected {expected}, got {actual}")

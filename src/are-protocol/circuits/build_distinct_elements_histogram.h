@@ -14,10 +14,10 @@
 //
 // Input layout (LSB first per value):
 //   [0, n*k)                       : user values (user i at i*k..i*k+k-1)
-//   [n*k, n*k + noise_bits)        : signed Laplace/Gaussian noise sample
+//   [n*k, n*k + noise_bits)        : two's-complement Laplace/Gaussian noise sample
 //   [n*k + noise_bits]             : CONSTANT-1 wire (protocol must set to 1)
 //
-// Output: distinct + noise, max(K+1, noise_bits) + 1 bits wide.
+// Output: distinct + noise in two's complement, max(K+1, noise_bits) + 1 bits wide.
 //
 // NOT is implemented as XOR with the constant-1 input wire — avoids
 // NOT_GATE entirely (which has known interaction issues with half-gates AND).
@@ -32,6 +32,8 @@ inline emp::BristolFormat* buildDistinctElementsHistogramCircuit(int n_users, in
 
     int next_wire = total_inputs;
     std::vector<int> gates;
+    const int zero_wire = next_wire++;
+    gates.insert(gates.end(), {0, 0, zero_wire, XOR_GATE});
 
     // ── Adder helpers ───────────────────────────────────────────────────────
     auto halfAdder = [&](int a, int b) -> std::pair<int, int> {
@@ -158,12 +160,13 @@ inline emp::BristolFormat* buildDistinctElementsHistogramCircuit(int n_users, in
     std::vector<int> noise(noise_bits);
     int noise_base = N * K;
     for (int b = 0; b < noise_bits; b++) noise[b] = noise_base + b;
+    const int out_bits = std::max(distinct.size(), noise.size()) + 1;
+    distinct.resize(out_bits, zero_wire);
+    const int noise_sign = noise.back();
+    noise.resize(out_bits, noise_sign);
     std::vector<int> noisy = rippleAdd(distinct, noise);
 
     // ── Output (copy through XOR with zero) ─────────────────────────────────
-    int zero_wire = next_wire++;
-    gates.insert(gates.end(), {0, 0, zero_wire, XOR_GATE});
-    int out_bits = (int)noisy.size();
     for (int b = 0; b < out_bits; b++) {
         int ow = next_wire++;
         gates.insert(gates.end(), {noisy[b], zero_wire, ow, XOR_GATE});

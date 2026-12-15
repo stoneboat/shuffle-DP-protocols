@@ -1,11 +1,39 @@
-"""Count both directions of inter-party TCP streams in separate, untimed local trials."""
+"""Measure inter-party TCP streams and optionally delay each direction."""
 
+from collections import deque
 import contextlib
+import select
 import socket
 import socketserver
 import threading
 import time
 from pathlib import Path
+
+
+def _delayed_chunks(source, delay):
+    # Read ahead while earlier bytes are in flight. Sleeping once per recv()
+    # would turn the delay into a throughput limit on large transfers.
+    pending = deque()
+    while True:
+        if pending:
+            due, chunk = pending[0]
+            remaining = due - time.perf_counter()
+            if remaining <= 0:
+                pending.popleft()
+                if not chunk:
+                    return
+                yield chunk
+                continue
+            # A scheduler sleep can exceed the entire 50 us LAN delay.
+            if remaining < 0.00008:
+                continue
+            if len(pending) >= 256 or not pending[-1][1]:
+                time.sleep(remaining)
+                continue
+            if not select.select([source], [], [], remaining)[0]:
+                continue
+        chunk = source.recv(65536)
+        pending.append((time.perf_counter() + delay, chunk))
 
 
 class _Relay(socketserver.BaseRequestHandler):
@@ -26,13 +54,13 @@ class _Relay(socketserver.BaseRequestHandler):
             with remote:
                 # Simultaneous forwarding lets full-duplex TLS exchanges drain.
                 local = self.request
+                for sock in (local, remote):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
                 def copy(source, target, sender):
                     count = 0
                     try:
-                        while True:
-                            chunk = source.recv(65536)
-                            if not chunk:
-                                break
+                        for chunk in _delayed_chunks(source, meter.delay_s):
                             target.sendall(chunk)
                             count += len(chunk)
                     except OSError as exc:
@@ -59,10 +87,11 @@ class PeerMeter:
     both to exit before leaving it. Self-connections use the real ports.
     """
 
-    def __init__(self, run_dir, ports):
+    def __init__(self, run_dir, ports, delay_s=0.0):
         if len(ports) != 2 or ports[0] == ports[1]:
             raise ValueError("expected two distinct VM ports")
         self.ports = tuple(ports)
+        self.delay_s = delay_s
         self.hostfiles = [Path(run_dir) / f"meter-hosts-{i}" for i in range(2)]
         self.sent_bytes = [0, 0]
         self.lock = threading.Lock()

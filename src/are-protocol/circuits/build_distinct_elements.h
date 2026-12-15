@@ -9,9 +9,9 @@
 // Output is (#{distinct values} - 1) + noise; the "+1" is added in the clear
 // Input layout (LSB first per value):
 //   [0, n*k)                 : user values — user i's value at wires i*k..i*k+k-1
-//   [n*k, n*k + noise_bits)  : single noise sample (unsigned, LSB first)
+//   [n*k, n*k + noise_bits)  : two's-complement noise sample, LSB first
 //
-// Output: noisy (count-1), max(count_bits, noise_bits)+1 bits wide.
+// Output: noisy (count-1) in two's complement, max(count_bits, noise_bits)+1 bits wide.
 
 inline emp::BristolFormat* buildDistinctElementsCircuit(int n_users, int k_bits, int noise_bits) {
     assert(n_users >= 2 && k_bits >= 1 && noise_bits >= 1);
@@ -166,10 +166,13 @@ inline emp::BristolFormat* buildDistinctElementsCircuit(int n_users, int k_bits,
     int noise_base = N * K;
     for (int b = 0; b < noise_bits; b++) noise[b] = noise_base + b;
 
+    const int out_bits = std::max(count.size(), noise.size()) + 1;
+    count.resize(out_bits, zero_wire);
+    const int noise_sign = noise.back();
+    noise.resize(out_bits, noise_sign);
     std::vector<int> noisy = rippleAdd(count, noise);
 
-    // Output
-    int out_bits = (int)noisy.size();
+    // Output the fixed-width sum without the carry-out.
     for (int b = 0; b < out_bits; b++) {
         int ow = next_wire++;
         gates.insert(gates.end(), {noisy[b], zero_wire, ow, XOR_GATE});

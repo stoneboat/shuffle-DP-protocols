@@ -1,4 +1,5 @@
 #include "../shuffler.h"
+#include "parallel_io.h"
 
 #include <emp-tool/io/net_io_channel.h>
 
@@ -7,6 +8,9 @@
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
+#include <ctime>
+#include <omp.h>
 #include <stdexcept>
 #include <string_view>
 
@@ -25,51 +29,76 @@ int positive_int(std::string_view arg) {
 
 void relay(int clients, int base_port) {
     if (base_port > 65535 || clients > (65535 - base_port) / 2) {
-        throw std::invalid_argument("relay ports exceed TCP range");
+        throw std::invalid_argument("shuffler ports exceed TCP range");
     }
     secure_shuffler::Shuffler shuffler;
-    std::uint64_t payload_bytes = 0;
-    std::uint64_t ingress_wire_bytes = 0;
-    Clock::duration enqueue_time{};
-
-    for (int c = 0; c < clients; ++c) {
-        emp::NetIO input(nullptr, base_port + clients + c, true);
-        for (;;) {
-            std::uint32_t length;
-            input.recv_data(&length, sizeof(length));
-            ingress_wire_bytes += sizeof(length);
-            if (length == 0) break;
-            // Bound the allocation without inspecting the application record format.
-            if (length > max_frame_bytes) {
-                throw std::runtime_error("relay frame exceeds 1 MiB limit");
-            }
-            secure_shuffler::Bytes box(length);
-            input.recv_data(box.data(), box.size());
-            ingress_wire_bytes += length;
-            payload_bytes += length;
-            const auto start = Clock::now();
-            shuffler.submit(std::move(box));
-            enqueue_time += Clock::now() - start;
+    using secure_shuffler::Bytes;
+    secure_shuffler::integration::ClientSockets inputs(clients, base_port + clients);
+    emp::NetIO output(nullptr, base_port + 2 * clients, true);
+    std::vector<std::vector<Bytes>> ciphertexts(inputs.workers);
+    std::vector<Bytes> pending(clients);
+    std::vector<uint64_t> wire_bytes(clients);
+    const auto ingress_start = std::clock();
+    inputs.drain([&](size_t worker, size_t c, const unsigned char* data, size_t size) {
+        auto& tail = pending[c];
+        if (!size) {
+            if (tail.size() != sizeof(uint32_t) || std::any_of(tail.begin(), tail.end(), [](auto b) { return b; }))
+                throw std::runtime_error("Missing relay end marker");
+            return;
         }
-    }
+        wire_bytes[c] += size;
+        tail.insert(tail.end(), data, data + size);
+        size_t offset = 0;
+        while (tail.size() - offset >= sizeof(uint32_t)) {
+            uint32_t length;
+            std::memcpy(&length, tail.data() + offset, sizeof(length));
+            if (length > max_frame_bytes) throw std::runtime_error("Shuffler frame exceeds 1 MiB limit");
+            if (length == 0) {
+                if (tail.size() - offset != sizeof(length)) throw std::runtime_error("Data after relay end marker");
+                break;
+            }
+            if (tail.size() - offset < sizeof(length) + length) break;
+            offset += sizeof(length);
+            ciphertexts[worker].emplace_back(tail.data() + offset, tail.data() + offset + length);
+            offset += length;
+        }
+        tail.erase(tail.begin(), tail.begin() + offset);
+    });
+    shuffler.collect(ciphertexts);
+    const double ingress_cpu_s = double(std::clock() - ingress_start) / CLOCKS_PER_SEC;
+    const auto ingress_wire_bytes = std::accumulate(wire_bytes.begin(), wire_bytes.end(), uint64_t{0});
 
     const auto before_permute = Clock::now();
-    auto batch = shuffler.flush();
+    const int shuffle_workers = omp_get_max_threads();
+    auto batch = shuffler.flush(shuffle_workers);
     const auto permute_time = Clock::now() - before_permute;
 
-    // A single outgoing stream carries only shuffled boxes and record lengths.
-    emp::NetIO output(nullptr, base_port + 2 * clients, true);
+    const auto payload_bytes = ingress_wire_bytes - sizeof(uint32_t) * (batch.size() + clients);
+    // A single outgoing stream carries only shuffled ciphertexts and record lengths.
+    Bytes frames;
+    frames.reserve(256 * 1024);
     for (const auto& record : batch) {
         const auto length = static_cast<std::uint32_t>(record.size());
-        output.send_data(&length, sizeof(length));
-        output.send_data(record.data(), record.size());
+        const auto offset = frames.size();
+        frames.resize(offset + sizeof(length) + length);
+        std::memcpy(frames.data() + offset, &length, sizeof(length));
+        std::memcpy(frames.data() + offset + sizeof(length), record.data(), length);
+        if (frames.size() >= 256 * 1024) {
+            output.send_data(frames.data(), frames.size());
+            frames.clear();
+        }
     }
+    if (!frames.empty()) output.send_data(frames.data(), frames.size());
     const std::uint32_t end = 0;
     output.send_data(&end, sizeof(end));
     output.flush();
+    const auto forward_time = Clock::now() - (before_permute + permute_time);
     std::cout << std::fixed << std::setprecision(9)
-              << "P3_RELAY ingress_s=" << std::chrono::duration<double>(enqueue_time).count()
+              << "P3_RELAY ingress_s=" << ingress_cpu_s << " ingress_timer=process_cpu"
               << " permute_s=" << std::chrono::duration<double>(permute_time).count()
+              << " readers=" << inputs.workers
+              << " worker_limit=" << shuffle_workers
+              << " forward_s=" << std::chrono::duration<double>(forward_time).count()
               << " payload_bytes=" << payload_bytes << " records=" << batch.size()
               << " ingress_wire_bytes=" << ingress_wire_bytes
               << " egress_wire_bytes=" << output.counter << '\n';
@@ -85,7 +114,7 @@ int main(int argc, char** argv) {
         relay(positive_int(argv[1]), positive_int(argv[2]));
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << "Relay failed: " << error.what() << '\n';
+        std::cerr << "Shuffler failed: " << error.what() << '\n';
         return 1;
     }
 }

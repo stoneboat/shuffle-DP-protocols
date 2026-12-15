@@ -8,6 +8,9 @@
 #endif
 
 #include <mcl/bn.hpp>
+#include <openssl/bn.h>
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -16,12 +19,50 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdint>
+#include <memory>
+#include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
 using namespace mcl::bn;
+
+inline void fillAREPrivateBytes(unsigned char* bytes, int size) {
+    if (size != 0 && RAND_priv_bytes(bytes, size) != 1)
+        throw std::runtime_error("ARE random byte generation failed");
+}
+
+inline Fr sampleAREScalar() {
+    // The ARE setup initializes BN254 before any encoding or share generation.
+    static const auto order = [] {
+        char decimal[3 * sizeof(Fr) + 1];
+        if (Fr::getModulo(decimal, sizeof(decimal)) == 0)
+            throw std::runtime_error("Cannot read the ARE scalar modulus");
+
+        BIGNUM* parsed = nullptr;
+        const int digits = BN_dec2bn(&parsed, decimal);
+        std::unique_ptr<BIGNUM, decltype(&BN_free)> modulus(parsed, BN_free);
+        if (digits <= 0 || !modulus || BN_is_zero(modulus.get()) || BN_is_negative(modulus.get()))
+            throw std::runtime_error("Invalid ARE scalar modulus");
+        return modulus;
+    }();
+
+    std::unique_ptr<BIGNUM, decltype(&BN_clear_free)> draw(BN_new(), BN_clear_free);
+    if (!draw || BN_priv_rand_range(draw.get(), order.get()) != 1)
+        throw std::runtime_error("ARE random scalar generation failed");
+
+    unsigned char bytes[sizeof(Fr)];
+    const int width = static_cast<int>(Fr::getByteSize());
+    Fr scalar;
+    bool imported = false;
+    if (BN_bn2lebinpad(draw.get(), bytes, width) == width)
+        scalar.setArray(&imported, bytes, width);
+    OPENSSL_cleanse(bytes, sizeof(bytes));
+    if (!imported)
+        throw std::runtime_error("Cannot import the sampled ARE scalar");
+    return scalar;
+}
 
 struct PublicParams {
     G1 g1;
@@ -91,7 +132,7 @@ private:
     }
 
     // emb(s) = bin(s) + 1, computed in Fr to handle arbitrary-length strings
-    Fr emb(const std::vector<int>& s) {
+    Fr emb(const std::vector<int>& s) const {
         Fr v(0), two(2);
         for (int b : s) { Fr::mul(v, v, two); Fr::add(v, v, Fr(b)); }
         Fr::add(v, v, Fr(1));
@@ -305,53 +346,45 @@ public:
         BuildLookupTable();
     }
 
-    EncodedData Encode(int party_index, const std::vector<int>& x_input) {
+    // Send gT^exponent. The byte codec uses an embedded integer, while
+    // whole-label OT uses a uniform scalar and recovers the group element.
+    EncodedData EncodeSenderExponent(int bit, const Fr& exponent) const {
+        const Fr r = sampleAREScalar();
+        const Fr signed_r = Fr(bit + 1) * r;
         EncodedData enc;
-        Fr r;
-        r.setByCSPRNG();
-
-        if (party_index == 0) {
-            int b0 = x_input[0];
-            std::vector<int> s_vec(x_input.begin() + 1, x_input.end());
-            Fr s_emb = emb(s_vec);
-
-            Fr chi(b0 + 1);
-            Fr chi_r, r_sq, chi_r_sq, exponent;
-            Fr::mul(chi_r,    chi, r);
-            Fr::mul(r_sq,     r,   r);
-            Fr::mul(chi_r_sq, chi, r_sq);
-            Fr::add(exponent, chi_r_sq, s_emb);
-
-            G1::mul(enc.part1, pp.g1, r);
-            G2::mul(enc.part2, pp.g2, chi_r);
-            GT::pow(enc.part3, pp.gT, exponent);
-
-        } else {
-            int b1 = x_input[0];
-
-            Fr chi;
-            Fr::neg(chi, Fr(b1 + 1));
-            Fr chi_r, r_sq, chi_r_sq;
-            Fr::mul(chi_r,    chi, r);
-            Fr::mul(r_sq,     r,   r);
-            Fr::mul(chi_r_sq, chi, r_sq);
-
-            G1::mul(enc.part1, pp.g1, r);
-            G2::mul(enc.part2, pp.g2, chi_r);
-            GT::pow(enc.part3, pp.gT, chi_r_sq);
-        }
-
+        G1::mul(enc.part1, pp.g1, r);
+        G2::mul(enc.part2, pp.g2, signed_r);
+        GT::pow(enc.part3, pp.gT, signed_r * r + exponent);
         return enc;
+    }
+
+    EncodedData Encode(int party_index, const std::vector<int>& x_input) const {
+        if (party_index == 0) {
+            std::vector<int> bits(x_input.begin() + 1, x_input.end());
+            return EncodeSenderExponent(x_input[0], emb(bits));
+        }
+        const Fr r = sampleAREScalar();
+        const Fr signed_r = -Fr(x_input[0] + 1) * r;
+        EncodedData enc;
+        G1::mul(enc.part1, pp.g1, r);
+        G2::mul(enc.part2, pp.g2, signed_r);
+        GT::pow(enc.part3, pp.gT, signed_r * r);
+        return enc;
+    }
+
+    static GT DecodeElement(const EncodedData& sum) {
+        GT product, value;
+        pairing(product, sum.part1, sum.part2);
+        GT::inv(product, product);
+        GT::mul(value, sum.part3, product);
+        return value;
     }
 
     // Decode: recover s from aggregated encoding.
     // If lookup table is built, uses O(1) hash lookup.
     // Otherwise falls back to brute-force O(2^ell_A) search.
-    std::vector<int> Decode(const EncodedData& sum) {
-        GT e_Y1_Y2, e_inv, P;
-        pairing(e_Y1_Y2, sum.part1, sum.part2);
-        GT::inv(e_inv, e_Y1_Y2);
-        GT::mul(P, sum.part3, e_inv);
+    std::vector<int> Decode(const EncodedData& sum) const {
+        GT P = DecodeElement(sum);
         // P = gT^emb(s) if bits matched, random GT element otherwise
 
         if (mmap_entries_) {

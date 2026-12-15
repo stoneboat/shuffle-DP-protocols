@@ -1,21 +1,21 @@
 #include "net_serialize.h"
-#include "gc_protocol.h"
-#ifdef ARE_SHUFFLER_PREFLIGHT
-#include "../secure-shuffler/integration/client_sink.h"
-#endif
+#include "whole_label.h"
+#include "../secure-shuffler/integration/client_send_shares.h"
 #include <iostream>
+#include <iomanip>
 #include <cstring>
 #include <memory>
 #include <array>
-#include <random>
-#ifdef _OPENMP
+#include <optional>
 #include <omp.h>
-#endif
 
 struct ClientArgs {
     std::string host = "127.0.0.1";
     int base_port = 12345;
     int client_id = 0;
+    std::filesystem::path setup;
+    std::filesystem::path input_file;
+    std::string relay_host;
     std::string input_bits;
     bool verbose = true;
 };
@@ -27,144 +27,190 @@ static ClientArgs parseArgs(int argc, char** argv) {
         if ((arg == "--host" || arg == "-h") && i+1 < argc) a.host = argv[++i];
         else if ((arg == "--port" || arg == "-p") && i+1 < argc) a.base_port = atoi(argv[++i]);
         else if ((arg == "--id" || arg == "-i") && i+1 < argc) a.client_id = atoi(argv[++i]);
-        else if ((arg == "--input") && i+1 < argc) a.input_bits = argv[++i];
+        else if (arg == "--setup" && i+1 < argc) a.setup = argv[++i];
+        else if (arg == "--input-file" && i+1 < argc) a.input_file = argv[++i];
+        else if (arg == "--relay-host" && i+1 < argc) a.relay_host = argv[++i];
+        else if (arg == "--input" && i+1 < argc) a.input_bits = argv[++i];
         else if (arg == "-q") a.verbose = false;
+        else throw std::invalid_argument("Unknown or incomplete client option: " + arg);
     }
+    if (a.setup.empty() || a.client_id < 0) throw std::invalid_argument("--setup and a valid client ID are required");
+    if (!a.input_file.empty()) {
+        std::ifstream input(a.input_file);
+        if (!a.input_bits.empty() || !std::getline(input, a.input_bits) || input.peek() != EOF)
+            throw std::invalid_argument("Expected a file with one line of input bits");
+    }
+    if (a.relay_host.empty()) a.relay_host = a.host;
     return a;
 }
 
-int main(int argc, char** argv) {
-    ClientArgs args = parseArgs(argc, argv);
-    int c = args.client_id;
+namespace whole_label {
 
-    // Connect to evaluator
-    if (args.verbose)
-        std::cout << "[Client " << c << "] Connecting to " << args.host
-                  << ":" << (args.base_port + c) << std::endl;
-    emp::NetIO* io = new emp::NetIO(args.host.c_str(), args.base_port + c, /*quiet=*/true);
-    if (args.verbose) std::cout << "[Client " << c << "] Connected." << std::endl;
+using secure_shuffler::integration::ClientShareSender;
 
-    // ── Phase 0: Receive partition info ──────────────────────────────────────
-    PartitionInfo pi = recvPartitionInfo(io);
-    assert(pi.client_id == c);
-#ifdef ARE_SHUFFLER_PREFLIGHT
-    if (pi.shares < 2) throw std::invalid_argument("shuffler preflight requires split shares");
-    secure_shuffler::integration::ClientSink relay(io, args.host.c_str(), args.base_port + pi.num_clients + c);
-    auto* share_io = &relay;
-    auto phase_int = [&](int value) { relay.send_phase_int(io, value); };
-    auto phase_flush = [&] { relay.flush_phase(io); };
-    auto wire_id = [](int) {};  // Tags travel inside sealed share records.
-#else
-    auto* share_io = io;
-    auto phase_int = [&](int value) { sendInt(io, value); };
-    auto phase_flush = [&] { io->flush(); };
-    auto wire_id = phase_int;
-#endif
+// Measure the public payload like the masked encodings, excluding socket writes.
+template<class T>
+void sendDirect(emp::NetIO& direct, const T& value, bool boundary, ClientMetrics& metrics) {
+    const auto before = direct.counter;
+    double elapsed = 0;
+    {
+        ClientTimer timer(elapsed);
+        direct.send_data(&value, sizeof(value));
+    }
+    auto& phase = boundary ? metrics.boundary_time_us : metrics.ot_are_time_us;
+    auto& wire = boundary ? metrics.wire_boundary_bytes : metrics.wire_ot_are_bytes;
+    auto& raw = boundary ? metrics.boundary_are_bytes : metrics.ot_are_bytes;
+    phase -= elapsed;
+    wire += direct.counter - before;
+    raw += sizeof(value);
+}
+
+inline void sendInputs(emp::NetIO& direct, ClientShareSender& relay, const PartitionInfo& pi,
+                       const std::string& bits, const std::map<int, emp::block>& labels,
+                       emp::block delta, const RabinOTARE& ot, ClientMetrics& metrics) {
+    ClientTimer timer(metrics.ot_are_time_us);
+    std::map<int, int> choices;
+    for (size_t i = 0; i < pi.owned_inputs.size(); ++i) choices[pi.owned_inputs[i]] = bits[i] - '0';
+    const auto inputs = inputContributions(pi);
+    struct Input {
+        Encoding enc;
+        Ciphertexts<16> encrypted;
+    };
+    std::vector<Input> values(inputs.size());
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto [wire, consumer] = inputs[i];
+        auto& value = values[i];
+        if (consumer != pi.client_id) {
+            value.enc = encodeReceiver(ot, choices.at(wire));
+            continue;
+        }
+        const auto zero = labels.at(wire);
+        const auto one = zero ^ delta;
+        const auto tag = transferTag(consumer, wire);
+        value.enc = encodeSender<16>(ot, {bytes(zero), bytes(one)}, tag, value.encrypted);
+        // When the garbler owns this bit, combine both roles before sharing.
+        if (auto choice = choices.find(wire); choice != choices.end()) {
+            const auto receiver = encodeReceiver(ot, choice->second);
+            for (size_t j = 0; j < 2; ++j) addOTEncoding(value.enc[j], receiver[j]);
+        }
+    }
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto [wire, consumer] = inputs[i];
+        const auto& value = values[i];
+        const auto tag = transferTag(consumer, wire);
+        relay.sendPair(direct, value.enc[0], value.enc[1], tag, std::nullopt, pi.shares, ot.getParams(), metrics);
+        metrics.ot_are_bytes += 2 * ENCODED_DATA_SIZE;
+        if (consumer == pi.client_id) sendDirect(direct, value.encrypted, false, metrics);
+    }
+}
+
+inline void sendBoundaries(emp::NetIO& direct, ClientShareSender& relay, const PartitionInfo& pi,
+                           std::map<int, emp::block>& labels, emp::block delta, bool consumer_side,
+                           const RabinOTARE& ot, ClientMetrics& metrics) {
+    ClientTimer timer(metrics.boundary_time_us);
+    const auto& edges = consumer_side ? pi.boundary_in : pi.boundary_out;
+    struct Transfer {
+        Encoding enc;
+        Ciphertexts<32> encrypted;
+        Boundary mask;
+        emp::block zero;
+    };
+    for (size_t base = 0; base < edges.size(); base += 128) {
+        const size_t count = std::min<size_t>(128, edges.size() - base);
+        std::vector<Transfer> values(count);
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (size_t i = 0; i < count; ++i) {
+            const auto [wire, other] = edges[base + i];
+            auto& value = values[i];
+            if (consumer_side) {
+                const auto tag = transferTag(pi.client_id, wire);
+                fillAREPrivateBytes(reinterpret_cast<unsigned char*>(&value.zero), sizeof(value.zero));
+                fillAREPrivateBytes(value.mask.data(), value.mask.size());
+                const auto one = value.zero ^ delta;
+                const auto first = xorMask(concatenate(value.zero, one), value.mask);
+                const auto second = xorMask(concatenate(one, value.zero), value.mask);
+                value.enc = encodeSender<32>(ot, {first, second}, tag, value.encrypted);
+            } else {
+                const auto zero = labels.at(wire);
+                const int bit = emp::getLSB(zero);
+                const auto first = bit ? (zero ^ delta) : zero;
+                value.mask = concatenate(hashBoundaryLabel(first, wire, other),
+                                         hashBoundaryLabel(first ^ delta, wire, other));
+                value.enc = encodeReceiver(ot, bit);
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto [wire, other] = edges[base + i];
+            const auto tag = transferTag(consumer_side ? pi.client_id : other, wire);
+            const auto& value = values[i];
+            relay.sendPair(direct, value.enc[0], value.enc[1], tag, value.mask, pi.shares, ot.getParams(), metrics);
+            metrics.boundary_are_bytes += 2 * ENCODED_DATA_SIZE;
+            if (consumer_side) {
+                labels[wire] = value.zero;
+                sendDirect(direct, value.encrypted, true, metrics);
+            }
+        }
+    }
+}
+
+} // namespace whole_label
+
+int main(int argc, char** argv) try {
+    auto args = parseArgs(argc, argv);
+    const int c = args.client_id;
+    const auto pi = readPartition(args.setup, c);
+    if (args.base_port < 1 || args.base_port > 65535 || pi.num_clients > (65535 - args.base_port) / 2)
+        throw std::invalid_argument("Client and relay ports exceed the TCP port range");
+    const secure_shuffler::ShareCipher cipher(secure_shuffler::SessionKey::read(std::cin));
+    auto connection = std::make_unique<emp::NetIO>(args.host.c_str(), args.base_port + c, true);
+    auto* io = connection.get();
+    secure_shuffler::integration::ClientShareSender relay(cipher, args.relay_host.c_str(), args.base_port + pi.num_clients + c);
     if (args.verbose) {
-        std::cout << "[Client " << c << "] Partition: inputs [" << pi.inp_start << "," << pi.inp_end << ")  gates [" << pi.gate_start << "," << pi.gate_end << ")" << "  boundary_in=" << pi.boundary_in.size() << "  boundary_out=" << pi.boundary_out.size() << "  output_wires=" << pi.output_wires.size() << std::endl;
+        std::cout << "[Client " << c << "] Partition: ";
+        std::cout << "owned inputs=" << pi.owned_inputs.size() << "  garbled inputs=" << pi.garbled_inputs.size();
+        std::cout << "  gates [" << pi.gate_start << "," << pi.gate_end << ")"
+                  << "  boundary_in=" << pi.boundary_in.size() << "  boundary_out=" << pi.boundary_out.size()
+                  << "  output_wires=" << pi.output_wires.size() << std::endl;
     }
 
-    emp::block delta, mitccrh_seed;
-    deriveDeltaAndSeed(delta, mitccrh_seed);
-    if (args.verbose)
-        std::cout << "[Client " << c << "] Delta+seed derived locally." << std::endl;
+    RabinOTARE ot;
+    ot.Setup();
+    auto start_ns = waitForBenchmarkStart("client-" + std::to_string(c));
+    if (!start_ns) start_ns = monotonicNanos();
 
-    emp::MITCCRH<8> garble_mitccrh;
-    garble_mitccrh.setS(mitccrh_seed);
-
-    StringOTARE ot_input(8, 4);
-    ot_input.Setup(/*build_table=*/false);
-
-    int n_inputs = pi.inp_end - pi.inp_start;
-    std::vector<emp::block> W0_inputs(n_inputs);
-    if (n_inputs > 0) {
-        emp::PRG prg_inp;
-        prg_inp.random_block(W0_inputs.data(), n_inputs);
-    }
-
-    std::map<int, emp::block> W0_wire;
-    for (int i = 0; i < n_inputs; i++)
-        W0_wire[pi.inp_start + i] = W0_inputs[i];
-
-    std::vector<int> my_input_bits(n_inputs);
-    if (!args.input_bits.empty() && (int)args.input_bits.size() >= n_inputs) {
-        for (int i = 0; i < n_inputs; i++)
-            my_input_bits[i] = args.input_bits[i] - '0';
-    } else {
-        std::mt19937 rng(42 + c);
-        std::uniform_int_distribution<int> bit_dist(0, 1);
-        for (int i = 0; i < n_inputs; i++)
-            my_input_bits[i] = bit_dist(rng);
-    }
-
-    // Metrics
     ClientMetrics metrics;
+    emp::block delta, mitccrh_seed;
+    emp::MITCCRH<8> garble_mitccrh;
+    std::map<int, emp::block> W0_wire;
+    {
+        ClientTimer timer(metrics.input_prepare_us);
+        if (args.input_bits.size() != pi.owned_inputs.size()
+            || args.input_bits.find_first_not_of("01") != std::string::npos)
+            throw std::invalid_argument("Input must give exactly the bits owned by this client in wire order");
+        emp::block seeds[2];
+        emp::PRG().random_block(seeds, 2);
+        delta = emp::set_bit(seeds[0], 0);
+        mitccrh_seed = seeds[1];
+        garble_mitccrh.setS(mitccrh_seed);
+        emp::PRG input_prg;
+        for (int wire : pi.garbled_inputs) input_prg.random_block(&W0_wire[wire], 1);
+    }
+
     metrics.client_id = c;
     metrics.share_count = pi.shares;
     metrics.num_gates = pi.gate_end - pi.gate_start;
-    metrics.num_input_wires = n_inputs;
+    metrics.num_input_wires = (int)pi.owned_inputs.size();
     metrics.num_boundary_in = (int)pi.boundary_in.size();
     metrics.num_boundary_out = (int)pi.boundary_out.size();
-    uint64_t wire_snap_start = io->counter;
 
     // ── Phase 1: Boundary handling (as consumer) ────────────────────────────
-    int nthreads = 1;
-#ifdef _OPENMP
-    nthreads = omp_get_max_threads();
-#endif
-    std::vector<std::unique_ptr<PermXOTARE>> pxt_pool(nthreads);
-    {
-        int n_boundary = recvInt(io);
-        if (n_boundary != (int)pi.boundary_in.size()) throw std::runtime_error("Boundary count mismatch");
-        ScopedTimer bt(metrics.boundary_time_us);
-        if (n_boundary || !pi.boundary_out.empty()) {
-            for (auto& pxt : pxt_pool) {
-                pxt.reset(new PermXOTARE(8, 4));
-                pxt->Setup(/*build_table=*/false);
-            }
-        }
-        if (n_boundary > 0) {
-            phase_int(n_boundary);
-            for (int base = 0; base < n_boundary; base += 128) {
-                int count = std::min(128, n_boundary - base);
-                std::vector<std::array<PXTSenderEnc,16>> encs(count);
-                std::vector<emp::block> W0_dsts(count);
-                #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
-                for (int i = 0; i < count; i++) {
-                    int tid = 0;
-                #ifdef _OPENMP
-                    tid = omp_get_thread_num();
-                #endif
-                    emp::PRG prg_bnd;
-                    prg_bnd.random_block(&W0_dsts[i], 1);
-                    emp::block W1_dst = W0_dsts[i] ^ delta;
-                    uint8_t raw_dst0[16], raw_dst1[16];
-                    memcpy(raw_dst0, &W0_dsts[i], 16);
-                    memcpy(raw_dst1, &W1_dst, 16);
-                    for (int j = 0; j < 16; j++) encs[i][j] = pxt_pool[tid]->EncodeSender(byteToBits(raw_dst0[j]), byteToBits(raw_dst1[j]));
-                }
-                for (int i = 0; i < count; i++) {
-                    int wire = pi.boundary_in[base + i].first;
-                    W0_wire[wire] = W0_dsts[i];
-                    wire_id(wire);
-                    for (int j = 0; j < 16; j++) {
-                        const auto& se = encs[i][j];
-                        sendBoundaryEncodingShares(share_io, se.ot_enc.enc1, se.ot_enc.enc2, packBoundaryMask(se.r), boundaryShareTag(c, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
-                    }
-                }
-            }
-            metrics.boundary_are_bytes += (size_t)n_boundary * 16 * 2 * ENCODED_DATA_SIZE;
-            phase_flush();
-        }
-    }
-    recvInt(io);
-    uint64_t wire_snap_after_boundary_consumer = io->counter;
-    metrics.wire_boundary_bytes = wire_snap_after_boundary_consumer - wire_snap_start;
+    whole_label::sendBoundaries(*io, relay, pi, W0_wire, delta, true, ot, metrics);
 
     // ── Phase 1b: Garble gates ──────────────────────────────────────────────
     std::vector<emp::block> garbled_tables;
     {
-        ScopedTimer gt(metrics.garble_time_us);
+        ClientTimer gt(metrics.garble_time_us);
         int ng = pi.gate_end - pi.gate_start;
         for (int gi = 0; gi < ng; gi++) {
             int in0   = pi.gate_data[gi*4 + 0];
@@ -195,136 +241,40 @@ int main(int argc, char** argv) {
 
     // ── Send garbled tables ─────────────────────────────────────────────────
     uint64_t wire_snap_before_garble_send = io->counter;
+    sendBlock(io, mitccrh_seed);
     sendInt(io, (int)garbled_tables.size());
     if (!garbled_tables.empty())
         io->send_block(garbled_tables.data(), (int)garbled_tables.size());
     metrics.wire_garble_bytes = io->counter - wire_snap_before_garble_send;
 
     // ── Send boundary producer data ─────────────────────────────────────────
-    uint64_t wire_snap_before_producer = io->counter;
-    {
-        ScopedTimer bt(metrics.boundary_time_us);
-        int n_prod = (int)pi.boundary_out.size();
-        phase_int(n_prod);
-        for (int base = 0; base < n_prod; base += 128) {
-            int count = std::min(128, n_prod - base);
-            std::vector<std::array<PXTReceiverEnc,16>> encs(count);
-            #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 4)
-            for (int i = 0; i < count; i++) {
-                int tid = 0;
-            #ifdef _OPENMP
-                tid = omp_get_thread_num();
-            #endif
-                int wire = pi.boundary_out[base + i].first;
-                emp::block W0_w = W0_wire.at(wire);
-                int perm_bit = emp::getLSB(W0_w);
-                emp::block H_Kp0 = hashBlock(perm_bit ? (W0_w ^ delta) : W0_w);
-                emp::block H_Kp1 = hashBlock(perm_bit ? W0_w : (W0_w ^ delta));
-                uint8_t raw_HKp0[16], raw_HKp1[16];
-                memcpy(raw_HKp0, &H_Kp0, 16);
-                memcpy(raw_HKp1, &H_Kp1, 16);
-                for (int j = 0; j < 16; j++) encs[i][j] = pxt_pool[tid]->EncodeReceiver(perm_bit, byteToBits(raw_HKp0[j]), byteToBits(raw_HKp1[j]));
-            }
-            for (int i = 0; i < count; i++) {
-                auto [wire, consumer] = pi.boundary_out[base + i];
-                wire_id(wire);
-                wire_id(consumer);
-                for (int j = 0; j < 16; j++) {
-                    const auto& re = encs[i][j];
-                    sendBoundaryEncodingShares(share_io, re.ot_enc.enc1, re.ot_enc.enc2, packBoundaryMask(re.s_concat), boundaryShareTag(consumer, wire, j, pi.num_wires), pi.shares, ot_input.getParams(), metrics);
-                }
-            }
-        }
-        metrics.boundary_are_bytes += (size_t)n_prod * 16 * 2 * ENCODED_DATA_SIZE;
-    }
-    metrics.wire_boundary_bytes += io->counter - wire_snap_before_producer;
+    whole_label::sendBoundaries(*io, relay, pi, W0_wire, delta, false, ot, metrics);
 
-    // ── Send output W0 labels ───────────────────────────────────────────────
+    // ── Send output decoding bits ──────────────────────────────────────────
     sendInt(io, (int)pi.output_wires.size());
     for (int w : pi.output_wires) {
         sendInt(io, w);
-        sendBlock(io, W0_wire[w]);
+        sendBool(io, emp::getLSB(W0_wire.at(w)));
     }
 
     // ── Compute and send OT-ARE encodings for input wires ───────────────────
-    {
-        ScopedTimer ot_t(metrics.ot_are_time_us);
-
-        // Compute all encodings in parallel into a buffer, then send sequentially.
-        struct InputWireEnc {
-            int w;
-            SenderEncoding se[16];
-            ReceiverEncoding re[16];
-        };
-        std::vector<InputWireEnc> inp_encs(n_inputs);
-        int nthreads = 1;
-    #ifdef _OPENMP
-        nthreads = omp_get_max_threads();
-    #endif
-        std::vector<std::unique_ptr<StringOTARE>> ot_pool(nthreads);
-        for (int t = 0; t < nthreads; t++) {
-            ot_pool[t] = std::unique_ptr<StringOTARE>(new StringOTARE(8, 4));
-            ot_pool[t]->Setup(/*build_table=*/false);
-        }
-
-        #pragma omp parallel num_threads(nthreads)
-        {
-            int tid = 0;
-        #ifdef _OPENMP
-            tid = omp_get_thread_num();
-        #endif
-            StringOTARE& local_ot = *ot_pool[tid];
-
-            #pragma omp for schedule(dynamic, 4)
-            for (int i = 0; i < n_inputs; i++) {
-                int w = pi.inp_start + i;
-                int bit = my_input_bits[i];
-                emp::block W0 = W0_inputs[i];
-                emp::block W1 = W0 ^ delta;
-
-                uint8_t raw0[16], raw1[16];
-                memcpy(raw0, &W0, 16);
-                memcpy(raw1, &W1, 16);
-
-                inp_encs[i].w = w;
-                for (int j = 0; j < 16; j++) {
-                    inp_encs[i].se[j] = local_ot.EncodeSender(byteToBits(raw0[j]), byteToBits(raw1[j]));
-                    inp_encs[i].re[j] = local_ot.EncodeReceiver(bit);
-                }
-            }
-        }
-
-        uint64_t wire_snap_before_ot_send = io->counter;
-        phase_int(n_inputs);
-        for (int i = 0; i < n_inputs; i++) {
-            wire_id(inp_encs[i].w);
-            for (int j = 0; j < 16; j++) {
-                if (pi.shares > 1) {
-                    ScopedTimer share_t(metrics.share_time_us);
-                    sendInputEncodingShares(share_io, inp_encs[i].se[j], inp_encs[i].re[j], (uint64_t)inp_encs[i].w * 16 + j, pi.shares, ot_input.getParams());
-                    metrics.share_messages += pi.shares;
-                    metrics.share_bytes += pi.shares * INPUT_SHARE_BYTES;
-                } else {
-                    sendSenderEncoding(io, inp_encs[i].se[j]);
-                    sendReceiverEncoding(io, inp_encs[i].re[j]);
-                }
-            }
-        }
-        metrics.ot_are_bytes      += (size_t)n_inputs * 16 * (2 * 480 + 2 * 480);
-        metrics.wire_ot_are_bytes  = io->counter - wire_snap_before_ot_send;
-    }
-    metrics.wire_total_bytes = io->counter - wire_snap_start;
-
-#ifdef ARE_SHUFFLER_PREFLIGHT
-    relay.finish();
-#endif
-
-    // ── Send metrics ────────────────────────────────────────────────────────
-    sendClientMetrics(io, metrics);
+    whole_label::sendInputs(*io, relay, pi, args.input_bits, W0_wire, delta, ot, metrics);
     io->flush();
-#ifdef ARE_SHUFFLER_PREFLIGHT
-    relay.report(c, metrics, io->counter);
-#endif
+    if (shutdown(io->consocket, SHUT_WR) != 0) throw std::runtime_error("Cannot finish direct upload");
+    relay.finish();
+    const double online_s = double(monotonicNanos() - start_ns) / 1e9;
+    metrics.wire_total_bytes = io->counter + relay.wire_bytes();
+
+    relay.report(c, metrics, io->counter, online_s);
+    if (const char* directory = std::getenv("ARE_BENCHMARK_SYNC")) {
+        auto result = readExperiment(args.setup);
+        result.circuit_gates = pi.num_gates;
+        std::ofstream csv(std::filesystem::path(directory) / ("client-" + std::to_string(c) + ".csv"));
+        csv << std::setprecision(15) << CSV_HEADER << '\n';
+        writeCSVRow(csv, result, metrics);
+        csv.close();
+        if (!csv) throw std::runtime_error("Cannot write client benchmark CSV");
+    }
 
     if (args.verbose) {
         std::cout << "[Client " << c << "] Done. garble="
@@ -340,6 +290,8 @@ int main(int argc, char** argv) {
                   << std::endl;
     }
 
-    delete io;
     return 0;
+} catch (const std::exception& error) {
+    std::cerr << "[Client] " << error.what() << '\n';
+    return 1;
 }

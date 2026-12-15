@@ -19,16 +19,16 @@
 // flattened V).  Laplacian noise is added per Fenwick node for (eps,0)-DP.
 //
 // Input layout (all values k bits, LSB first):
-//   ── per-round sufficient statistics (T rounds) ──
+//   ── per-round unsigned sufficient statistics (T rounds) ──
 //     u_flat:  T * d  values   — u contribution at each round
 //     V_flat:  T * d*d values  — flattened V contribution at each round
-//   ── noise (one per Fenwick node, 1..T) ──
+//   ── two's-complement noise (one per Fenwick node, 1..T) ──
 //     noise_u: T * d  values   — Laplacian noise for u
 //     noise_V: T * d*d values  — Laplacian noise for V
 //
 //   Total input bits = 2 * T * (d + d*d) * k
 //
-// Output: T * (d + d*d) noisy prefix-sum values, each max_out_bits wide.
+// Output: T * (d + d*d) two's-complement noisy prefix sums, each max_out_bits wide.
 //   For round t:
 //     out_u[t][j]    = sum_{tau<=t} u[tau][j]    + tree_noise_u(t, j)
 //     out_V[t][i][j] = sum_{tau<=t} V[tau][i*d+j] + tree_noise_V(t, i*d+j)
@@ -51,6 +51,8 @@ inline emp::BristolFormat* buildLinearContextualCircuit(int num_steps, int feat_
     int total_inputs = total_data_bits + total_noise_bits;
     int next_wire = total_inputs;
     std::vector<int> gates;
+    const int zero_wire = next_wire++;
+    gates.insert(gates.end(), {0, 0, zero_wire, XOR_GATE});
 
     // ── Adder helpers ──────────────────────────────────────────────────────
 
@@ -95,6 +97,18 @@ inline emp::BristolFormat* buildLinearContextualCircuit(int num_steps, int feat_
         }
         if (carry != -1) res.push_back(carry);
         return res;
+    };
+
+    auto addSigned = [&](std::vector<int> a, std::vector<int> b, bool a_is_signed) {
+        const auto a_signed_width = a.size() + (a_is_signed ? 0 : 1);
+        const auto width = std::max(a_signed_width, b.size()) + 1;
+        const int a_extension = a_is_signed ? a.back() : zero_wire;
+        const int b_sign = b.back();
+        a.resize(width, a_extension);
+        b.resize(width, b_sign);
+        auto sum = rippleAdd(a, b);
+        sum.resize(width);
+        return sum;
     };
 
     // ── Input wire accessors ───────────────────────────────────────────────
@@ -147,17 +161,12 @@ inline emp::BristolFormat* buildLinearContextualCircuit(int num_steps, int feat_
         int i = t + 1;
         while (i > 0) {
             for (int dim = 0; dim < D; dim++) {
-                auto nw = getNoiseWires(i, dim);
-                std::vector<int> term;
-                if (fenwick[i][dim].empty())
-                    term = nw;
-                else
-                    term = rippleAdd(fenwick[i][dim], nw);
+                auto term = addSigned(fenwick[i][dim], getNoiseWires(i, dim), false);
 
                 if (acc[dim].empty())
-                    acc[dim] = term;
+                    acc[dim] = std::move(term);
                 else
-                    acc[dim] = rippleAdd(acc[dim], term);
+                    acc[dim] = addSigned(std::move(acc[dim]), std::move(term), true);
             }
             i -= (i & (-i));
         }
@@ -173,17 +182,13 @@ inline emp::BristolFormat* buildLinearContextualCircuit(int num_steps, int feat_
 
     int out_bits = T * D * max_out_bits;
 
-    // Zero wire for padding
-    int zero_wire = next_wire++;
-    gates.insert(gates.end(), {0, 0, zero_wire, XOR_GATE});
-
     // Output layout: ps[0][0..D-1], ps[1][0..D-1], ..., ps[T-1][0..D-1]
     // Within each round: first d entries are u, next d*d are V (row-major)
     for (int t = 0; t < T; t++) {
         for (int dim = 0; dim < D; dim++) {
             auto& ow = ps_wires[t][dim];
             for (int b = 0; b < max_out_bits; b++) {
-                int src = (b < (int)ow.size()) ? ow[b] : zero_wire;
+                int src = (b < (int)ow.size()) ? ow[b] : ow.back();
                 int dst = next_wire++;
                 gates.insert(gates.end(), {src, zero_wire, dst, XOR_GATE});
             }

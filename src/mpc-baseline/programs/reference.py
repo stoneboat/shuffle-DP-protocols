@@ -1,5 +1,13 @@
 """Independent plaintext oracles and public inputs for MPC preflight experiments."""
 
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from fixtures.comparison import gaussian_sum, noisy_prefixes
+from fixtures.noise import lcb_word_bits
+
+
 SELECTION_OFFSETS = (128, 130, 130, 127)
 DISTINCT_OFFSET = -2
 
@@ -23,7 +31,7 @@ def distinct(rows):
     return len({row[0] for row in rows}) + DISTINCT_OFFSET
 
 
-def fixture(workload, n, d=0, case="benchmark"):
+def fixture(workload, n, d=0, case="benchmark", *, bit_width=8, noise_owner=0):
     """Return the list of client input rows and the expected release."""
     if n < 1:
         raise ValueError("expected at least one client")
@@ -56,6 +64,38 @@ def fixture(workload, n, d=0, case="benchmark"):
         else:
             raise ValueError(f"invalid distinct fixture: {case}, n={n}")
         return rows, distinct(rows)
+    if workload == "gausssum":
+        max_value = (1 << bit_width) - 1
+        if case == "benchmark":
+            values = [(17 + 73 * i) & max_value for i in range(n)]
+            noise = -max(1, max_value // 4)
+        elif case == "lower-clamp":
+            values, noise = [0] * n, -1
+        elif case == "upper-clamp":
+            values, noise = [max_value] * n, 1
+        else:
+            raise ValueError(f"invalid Gaussian fixture: {case}")
+        rows = [[value] for value in values]
+        rows[noise_owner].append(noise)
+        return rows, gaussian_sum(values, noise, bit_width)
+    if workload == "lcb":
+        dimensions = d + d * d
+        max_value = (1 << bit_width) - 1
+        if case in ("benchmark", "private"):
+            data = [[(17 * t + 3 * j + 1) & max_value for j in range(dimensions)]
+                    for t in range(n)]
+            if case == "private":
+                return data, None
+            pattern = (-140, 300, 0, 3, -1)
+            node_noise = [[pattern[(t+j) % len(pattern)]
+                           for j in range(dimensions)] for t in range(n)]
+        elif case == "negative":
+            data = [[0] * dimensions for _ in range(n)]
+            node_noise = [[-1] * dimensions for _ in range(n)]
+        else:
+            raise ValueError(f"invalid LCB fixture: {case}")
+        rows = [row + noise for row, noise in zip(data, node_noise)]
+        return rows, noisy_prefixes(data, node_noise, lcb_word_bits(n, dimensions, bit_width))
     raise ValueError(f"unknown workload: {workload}")
 
 
@@ -68,4 +108,11 @@ if __name__ == "__main__":
     assert fixture("distinct", 4)[1] == 1
     assert fixture("distinct", 4, case="equal")[1] == -1
     assert fixture("distinct", 4, case="unique")[1] == 2
-    print("Seven plaintext fixture checks passed")
+    assert fixture("gausssum", 2, case="lower-clamp")[1] == 0
+    assert fixture("gausssum", 2, case="upper-clamp", bit_width=2)[1] == 6
+    gaussian_rows, gaussian_answer = fixture("gausssum", 4, bit_width=2, noise_owner=1)
+    assert gaussian_rows == [[1], [2, -1], [3], [0]] and gaussian_answer == 5
+    lcb_rows, lcb_answer = fixture("lcb", 3, 1, "negative", bit_width=1, noise_owner=1)
+    assert lcb_rows == [[0, 0, -1, -1]] * 3
+    assert lcb_answer == [-1, -1, -1, -1, -2, -2]
+    print("Plaintext fixture checks passed")

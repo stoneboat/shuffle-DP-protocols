@@ -2,7 +2,7 @@
 .local/
 runs/
 Player-Data/
-Programs/
+Programs/*/
 *.key
 __pycache__/
 .ipynb_checkpoints/

@@ -9,7 +9,9 @@ import subprocess
 import tempfile
 import time
 
-from benchmark import compile_program, fixture, prepare_servers, provision, stage_inputs
+from semi2k import compile_program, prepare_servers, provision
+from ingress import stage_inputs
+from reference import fixture
 
 
 def run_pair(framework, run, hosts, program, offline):
